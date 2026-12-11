@@ -1,0 +1,624 @@
+// Package supervisor runs on each worker host. It owns worker processes,
+// observes them independently of their own event loop (watchdog), numbers its
+// observations into a replayable host journal and serves the link protocol to
+// the manager and to worker-tools.
+package supervisor
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/koreychenko/agentmgr/internal/adapter"
+	"github.com/koreychenko/agentmgr/internal/config"
+	"github.com/koreychenko/agentmgr/internal/link"
+	"github.com/koreychenko/agentmgr/internal/protocol"
+)
+
+// Supervisor manages the workers of one host.
+type Supervisor struct {
+	cfg      config.Config
+	starters map[protocol.AgentType]adapter.Starter
+	self     string // path of the agentmgr binary, for worker-tools
+	log      *slog.Logger
+	instance string
+
+	mu      sync.Mutex
+	workers map[string]*wstate
+	journal []link.HostEvent
+	seq     int64
+	notify  chan struct{} // closed and replaced on every append
+}
+
+// New creates a supervisor. self is the agentmgr executable path.
+func New(cfg config.Config, starters map[protocol.AgentType]adapter.Starter, self string, log *slog.Logger) *Supervisor {
+	return &Supervisor{
+		cfg: cfg, starters: starters, self: self, log: log,
+		instance: uuid.NewString(),
+		workers:  map[string]*wstate{},
+		notify:   make(chan struct{}),
+	}
+}
+
+type pendingReq struct {
+	kind     string // question | permission
+	nativeID string
+	respond  func(adapter.Reply) error
+}
+
+type wstate struct {
+	sessionID  string
+	generation int64
+	w          adapter.Worker
+	startedAt  time.Time
+
+	mu           sync.Mutex
+	ready        bool
+	runID        string
+	run          protocol.RunState
+	closing      bool
+	pending      map[string]*pendingReq // question_id/permission_id -> request
+	lastProgress time.Time
+	toolsActive  int
+	unresponsive bool
+	stalled      bool
+}
+
+func (ws *wstate) waiting() bool {
+	return len(ws.pending) > 0
+}
+
+// emit appends an observation to the host journal.
+func (s *Supervisor) emit(sessionID, runID string, gen int64, typ protocol.EventType, reason string, payload any) {
+	var raw json.RawMessage
+	if payload != nil {
+		raw, _ = json.Marshal(payload)
+	}
+	s.mu.Lock()
+	s.seq++
+	ev := link.HostEvent{HostSeq: s.seq, SessionID: sessionID, RunID: runID, Generation: gen, Type: typ,
+		ObservedAt: time.Now().UTC(), Reason: reason, Payload: raw}
+	s.journal = append(s.journal, ev)
+	close(s.notify)
+	s.notify = make(chan struct{})
+	s.mu.Unlock()
+	s.log.Info("event", "type", typ, "session", sessionID, "run", runID, "seq", ev.HostSeq, "reason", reason)
+}
+
+// eventsAfter returns journal entries after seq and a channel closed on the next append.
+func (s *Supervisor) eventsAfter(seq int64) ([]link.HostEvent, <-chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []link.HostEvent
+	for _, ev := range s.journal {
+		if ev.HostSeq > seq {
+			out = append(out, ev)
+		}
+	}
+	return out, s.notify
+}
+
+func (s *Supervisor) ack(seq int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := 0
+	for i < len(s.journal) && s.journal[i].HostSeq <= seq {
+		i++
+	}
+	s.journal = append([]link.HostEvent(nil), s.journal[i:]...)
+}
+
+func (s *Supervisor) worker(sessionID string) (*wstate, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ws := s.workers[sessionID]
+	if ws == nil {
+		return nil, protocol.Errorf(protocol.ErrSessionNotFound, "no worker for session %s on this host", sessionID)
+	}
+	return ws, nil
+}
+
+// Handle implements link.Handler for manager and worker-tools requests.
+func (s *Supervisor) Handle(ctx context.Context, op string, body json.RawMessage) (any, error) {
+	switch op {
+	case link.OpStart:
+		var in link.StartWorker
+		if err := json.Unmarshal(body, &in); err != nil {
+			return nil, err
+		}
+		return nil, s.start(in)
+	case link.OpSend:
+		var in link.SendInput
+		if err := json.Unmarshal(body, &in); err != nil {
+			return nil, err
+		}
+		return nil, s.send(ctx, in)
+	case link.OpAnswer:
+		var in link.AnswerInput
+		if err := json.Unmarshal(body, &in); err != nil {
+			return nil, err
+		}
+		return nil, s.resolve(in.SessionID, in.QuestionID, adapter.Reply{Text: in.Answer})
+	case link.OpPermission:
+		var in link.PermissionInput
+		if err := json.Unmarshal(body, &in); err != nil {
+			return nil, err
+		}
+		return nil, s.resolve(in.SessionID, in.PermissionID, adapter.Reply{Allow: in.Allow, Message: in.Message})
+	case link.OpInterrupt:
+		var in link.SessionRef
+		if err := json.Unmarshal(body, &in); err != nil {
+			return nil, err
+		}
+		ws, err := s.worker(in.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		if ws.w.Capabilities()["interrupt"] != protocol.CapSupported {
+			return nil, protocol.Errorf(protocol.ErrCapabilityUnsupported, "interrupt not supported")
+		}
+		return nil, ws.w.Interrupt(ctx)
+	case link.OpClose:
+		var in link.SessionRef
+		if err := json.Unmarshal(body, &in); err != nil {
+			return nil, err
+		}
+		return nil, s.close(in.SessionID)
+	case link.OpSnapshot:
+		return s.snapshot(), nil
+	case link.OpPing:
+		return nil, nil
+	case link.OpAck:
+		var in link.Ack
+		if err := json.Unmarshal(body, &in); err != nil {
+			return nil, err
+		}
+		s.ack(in.Seq)
+		return nil, nil
+	case link.OpWorkerRequest:
+		var in link.WorkerRequest
+		if err := json.Unmarshal(body, &in); err != nil {
+			return nil, err
+		}
+		return s.workerRequest(ctx, in)
+	}
+	return nil, protocol.Errorf(protocol.ErrInvalidArgument, "unknown op %q", op)
+}
+
+func (s *Supervisor) snapshot() link.Snapshot {
+	s.mu.Lock()
+	snap := link.Snapshot{Instance: s.instance, LastSeq: s.seq}
+	list := make([]*wstate, 0, len(s.workers))
+	for _, ws := range s.workers {
+		list = append(list, ws)
+	}
+	s.mu.Unlock()
+	for _, ws := range list {
+		ws.mu.Lock()
+		pid := 0
+		if ws.w != nil {
+			pid = ws.w.PID()
+		}
+		snap.Workers = append(snap.Workers, link.WorkerSnapshot{SessionID: ws.sessionID, Generation: ws.generation,
+			PID: pid, Alive: true, Run: ws.run, RunID: ws.runID})
+		ws.mu.Unlock()
+	}
+	return snap
+}
+
+func (s *Supervisor) start(in link.StartWorker) error {
+	starter := s.starters[in.AgentType]
+	if starter == nil {
+		return protocol.Errorf(protocol.ErrInvalidArgument, "unknown agent_type %q", in.AgentType)
+	}
+	s.mu.Lock()
+	if _, ok := s.workers[in.SessionID]; ok {
+		s.mu.Unlock()
+		return nil // idempotent: already started
+	}
+	ws := &wstate{sessionID: in.SessionID, generation: time.Now().UnixNano(), startedAt: time.Now(),
+		runID: in.RunID, run: protocol.RunRunning, pending: map[string]*pendingReq{}, lastProgress: time.Now()}
+	s.workers[in.SessionID] = ws
+	s.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), s.cfg.Timeouts.Startup.D())
+		defer cancel()
+		w, err := starter(ctx, adapter.StartSpec{SessionID: in.SessionID, Cwd: in.Cwd, Prompt: in.Prompt,
+			SupervisorSocket: s.cfg.SupervisorSocket, SelfBinary: s.self})
+		if err != nil {
+			s.mu.Lock()
+			delete(s.workers, in.SessionID)
+			s.mu.Unlock()
+			s.emit(in.SessionID, in.RunID, ws.generation, protocol.EvSessionStartFailed, "start_error",
+				protocol.FailurePayload{Stage: "start", Detail: err.Error()})
+			return
+		}
+		ws.mu.Lock()
+		ws.w = w
+		ws.mu.Unlock()
+		s.emit(in.SessionID, in.RunID, ws.generation, protocol.EvRunStarted, "initial_prompt", nil)
+		go s.watch(ws)
+		s.pump(ws)
+	}()
+	return nil
+}
+
+func (s *Supervisor) send(ctx context.Context, in link.SendInput) error {
+	ws, err := s.worker(in.SessionID)
+	if err != nil {
+		return err
+	}
+	ws.mu.Lock()
+	if ws.w == nil {
+		ws.mu.Unlock()
+		return protocol.Errorf(protocol.ErrBusy, "worker is still starting")
+	}
+	if ws.closing {
+		ws.mu.Unlock()
+		return protocol.Errorf(protocol.ErrSessionClosed, "session is closing")
+	}
+	busy := ws.run == protocol.RunRunning || ws.run == protocol.RunWaitingInput || ws.run == protocol.RunWaitingPermission || ws.run == protocol.RunStalled
+	if busy && in.Delivery == protocol.DeliverRejectIfBusy {
+		ws.mu.Unlock()
+		return protocol.Errorf(protocol.ErrBusy, "session has an active run")
+	}
+	w := ws.w
+	ws.mu.Unlock()
+	if err := w.Send(ctx, in.Text, in.Delivery); err != nil {
+		return err
+	}
+	ws.mu.Lock()
+	ws.runID, ws.run, ws.stalled, ws.lastProgress = in.RunID, protocol.RunRunning, false, time.Now()
+	ws.mu.Unlock()
+	s.emit(ws.sessionID, in.RunID, ws.generation, protocol.EvRunStarted, "message", nil)
+	return nil
+}
+
+func (s *Supervisor) resolve(sessionID, id string, r adapter.Reply) error {
+	ws, err := s.worker(sessionID)
+	if err != nil {
+		return err
+	}
+	ws.mu.Lock()
+	p := ws.pending[id]
+	if p == nil {
+		ws.mu.Unlock()
+		return protocol.Errorf(protocol.ErrQuestionClosed, "request %s is not open on the worker", id)
+	}
+	delete(ws.pending, id)
+	if !ws.waiting() && (ws.run == protocol.RunWaitingInput || ws.run == protocol.RunWaitingPermission) {
+		ws.run = protocol.RunRunning
+	}
+	ws.lastProgress = time.Now()
+	ws.mu.Unlock()
+	return p.respond(r)
+}
+
+func (s *Supervisor) close(sessionID string) error {
+	ws, err := s.worker(sessionID)
+	if err != nil {
+		return err
+	}
+	ws.mu.Lock()
+	if ws.closing {
+		ws.mu.Unlock()
+		return nil
+	}
+	ws.closing = true
+	w := ws.w
+	ws.mu.Unlock()
+	if w == nil {
+		return nil
+	}
+	_ = w.Close()
+	grace := s.cfg.Timeouts.CloseGrace.D()
+	go func() {
+		t := time.NewTimer(grace)
+		defer t.Stop()
+		select {
+		case <-exited(w):
+			return
+		case <-t.C:
+		}
+		w.Kill(syscall.SIGTERM)
+		t.Reset(grace)
+		select {
+		case <-exited(w):
+		case <-t.C:
+			w.Kill(syscall.SIGKILL)
+		}
+	}()
+	return nil
+}
+
+// exited returns a channel closed when the worker process has exited.
+func exited(w adapter.Worker) <-chan struct{} {
+	ch := make(chan struct{})
+	go func() { w.Exit(); close(ch) }()
+	return ch
+}
+
+// addPending registers a worker request and emits the corresponding event.
+func (s *Supervisor) addPending(ws *wstate, kind string, ev adapter.Event) string {
+	prefix, state, typ := "q", protocol.RunWaitingInput, protocol.EvInputRequired
+	if kind == "permission" {
+		prefix, state, typ = "perm", protocol.RunWaitingPermission, protocol.EvPermissionRequired
+	}
+	id := protocol.NewID(prefix)
+	ws.mu.Lock()
+	ws.pending[id] = &pendingReq{kind: kind, nativeID: ev.NativeID, respond: ev.Respond}
+	ws.run = state
+	runID := ws.runID
+	ws.mu.Unlock()
+	var payload any = protocol.QuestionPayload{QuestionID: id, Text: ev.Text, Options: ev.Options}
+	if kind == "permission" {
+		payload = protocol.PermissionPayload{PermissionID: id, Action: ev.Action, Input: ev.Input}
+	}
+	s.emit(ws.sessionID, runID, ws.generation, typ, "worker_request", payload)
+	return id
+}
+
+// cancelPending closes an open request that the worker withdrew.
+func (s *Supervisor) cancelPending(ws *wstate, nativeID string) {
+	ws.mu.Lock()
+	var id string
+	var p *pendingReq
+	for k, v := range ws.pending {
+		if v.nativeID == nativeID {
+			id, p = k, v
+			break
+		}
+	}
+	if p == nil {
+		ws.mu.Unlock()
+		return
+	}
+	delete(ws.pending, id)
+	if !ws.waiting() {
+		ws.run = protocol.RunRunning
+	}
+	runID := ws.runID
+	ws.mu.Unlock()
+	typ := protocol.EvInputResolved
+	if p.kind == "permission" {
+		typ = protocol.EvPermissionResolved
+	}
+	s.emit(ws.sessionID, runID, ws.generation, typ, "worker_cancelled",
+		protocol.ResolvedPayload{ID: id, Resolution: "cancelled", By: "worker"})
+}
+
+// pump consumes adapter events until the worker exits.
+func (s *Supervisor) pump(ws *wstate) {
+	for ev := range ws.w.Events() {
+		ws.mu.Lock()
+		ws.lastProgress = time.Now()
+		if ws.unresponsive {
+			ws.unresponsive = false
+			ws.mu.Unlock()
+			s.emit(ws.sessionID, ws.runID, ws.generation, protocol.EvAgentRecovered, "activity", nil)
+			ws.mu.Lock()
+		}
+		runID := ws.runID
+		ws.mu.Unlock()
+		switch ev.Kind {
+		case adapter.Ready:
+			ws.mu.Lock()
+			ws.ready = true
+			ws.mu.Unlock()
+			s.emit(ws.sessionID, runID, ws.generation, protocol.EvSessionReady, "",
+				protocol.ReadyPayload{NativeSessionID: ev.NativeSessionID, PID: ws.w.PID(), Capabilities: ws.w.Capabilities()})
+		case adapter.Progress:
+			s.clearStall(ws)
+		case adapter.ToolStart:
+			ws.mu.Lock()
+			ws.toolsActive++
+			ws.mu.Unlock()
+			s.clearStall(ws)
+		case adapter.ToolEnd:
+			ws.mu.Lock()
+			if ws.toolsActive > 0 {
+				ws.toolsActive--
+			}
+			ws.mu.Unlock()
+			s.clearStall(ws)
+		case adapter.Question:
+			s.addPending(ws, "question", ev)
+		case adapter.Permission:
+			s.addPending(ws, "permission", ev)
+		case adapter.QuestionCancelled, adapter.PermissionCancelled:
+			s.cancelPending(ws, ev.NativeID)
+		case adapter.TaskCompleted:
+			s.emit(ws.sessionID, runID, ws.generation, protocol.EvTaskCompleted, "worker_reported",
+				protocol.TaskCompletedPayload{Summary: ev.Text})
+		case adapter.RunCompleted, adapter.RunFailed, adapter.RunCancelled:
+			typ, state := protocol.EvRunCompleted, protocol.RunCompleted
+			payload := protocol.RunResultPayload{Result: ev.Text}
+			if ev.Kind == adapter.RunFailed {
+				typ, state = protocol.EvRunFailed, protocol.RunFailed
+				payload = protocol.RunResultPayload{Error: ev.Text}
+			} else if ev.Kind == adapter.RunCancelled {
+				typ, state = protocol.EvRunCancelled, protocol.RunCancelled
+			}
+			ws.mu.Lock()
+			ws.run, ws.toolsActive, ws.stalled = state, 0, false
+			ws.mu.Unlock()
+			s.emit(ws.sessionID, runID, ws.generation, typ, "", payload)
+		}
+	}
+	s.exited(ws)
+}
+
+func (s *Supervisor) clearStall(ws *wstate) {
+	ws.mu.Lock()
+	if !ws.stalled {
+		ws.mu.Unlock()
+		return
+	}
+	ws.stalled = false
+	if ws.run == protocol.RunStalled {
+		ws.run = protocol.RunRunning
+	}
+	runID := ws.runID
+	ws.mu.Unlock()
+	s.emit(ws.sessionID, runID, ws.generation, protocol.EvAgentRecovered, "progress_resumed", nil)
+}
+
+// exited records the end of a worker process.
+func (s *Supervisor) exited(ws *wstate) {
+	st := ws.w.Exit()
+	ws.mu.Lock()
+	closing, run, runID := ws.closing, ws.run, ws.runID
+	pending := ws.pending
+	ws.pending = map[string]*pendingReq{}
+	ws.mu.Unlock()
+	s.mu.Lock()
+	delete(s.workers, ws.sessionID)
+	s.mu.Unlock()
+
+	for id, p := range pending {
+		typ := protocol.EvInputResolved
+		if p.kind == "permission" {
+			typ = protocol.EvPermissionResolved
+		}
+		s.emit(ws.sessionID, runID, ws.generation, typ, "worker_exited", protocol.ResolvedPayload{ID: id, Resolution: "closed", By: "worker"})
+	}
+	active := run == protocol.RunRunning || run == protocol.RunWaitingInput || run == protocol.RunWaitingPermission || run == protocol.RunStalled
+	fp := protocol.FailurePayload{Stage: "run", ExitCode: st.Code, Signal: st.Signal, LastState: run,
+		DiagnosticID: protocol.NewID("diag"), Detail: tail(st.Stderr, 1024)}
+	if !ws.ready {
+		fp.Stage = "startup"
+	}
+	if closing {
+		if active {
+			s.emit(ws.sessionID, runID, ws.generation, protocol.EvRunCancelled, "session_closed", nil)
+		}
+		s.emit(ws.sessionID, "", ws.generation, protocol.EvSessionExited, "closed_by_controller", fp)
+		return
+	}
+	if active {
+		s.emit(ws.sessionID, runID, ws.generation, protocol.EvRunFailed, "process_exited",
+			protocol.RunResultPayload{Error: exitText(st)})
+	}
+	s.emit(ws.sessionID, "", ws.generation, protocol.EvAgentCrashed, "unexpected_exit", fp)
+}
+
+// watch is the per-worker watchdog. It only reads timestamps and flags, so it
+// never blocks on the adapter's event loop.
+func (s *Supervisor) watch(ws *wstate) {
+	t := s.cfg.Timeouts
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	lastProbe := time.Now()
+	done := exited(ws.w)
+	for {
+		select {
+		case <-done:
+			return
+		case <-tick.C:
+		}
+		now := time.Now()
+		ws.mu.Lock()
+		w, ready, run, runID := ws.w, ws.ready, ws.run, ws.runID
+		waiting, tools, idle := ws.waiting(), ws.toolsActive, now.Sub(ws.lastProgress)
+		stalled := ws.stalled
+		ws.mu.Unlock()
+
+		if !ready && now.Sub(ws.startedAt) > t.Startup.D() {
+			s.emit(ws.sessionID, runID, ws.generation, protocol.EvSessionStartFailed, "startup_deadline",
+				protocol.FailurePayload{Stage: "startup", Suspected: true, Detail: "no ready signal within " + t.Startup.D().String()})
+			w.Kill(syscall.SIGKILL)
+			return
+		}
+		if run == protocol.RunRunning && !waiting && !stalled {
+			limit, reason := t.PhaseNoProgress.D(), "no_progress"
+			if tools > 0 {
+				limit, reason = t.ToolDeadline.D(), "tool_deadline"
+			}
+			if idle > limit {
+				ws.mu.Lock()
+				ws.stalled, ws.run = true, protocol.RunStalled
+				ws.mu.Unlock()
+				s.emit(ws.sessionID, runID, ws.generation, protocol.EvRunStalled, reason,
+					protocol.FailurePayload{Stage: "run", Suspected: true, LastState: run,
+						Detail: fmt.Sprintf("no progress for %s (tools active: %d)", idle.Round(time.Second), tools)})
+			}
+		}
+		if ready && w.Capabilities()["probe"] == protocol.CapSupported && now.Sub(lastProbe) > t.ProbeInterval.D() {
+			lastProbe = now
+			go s.probe(ws, w, runID)
+		}
+	}
+}
+
+func (s *Supervisor) probe(ws *wstate, w adapter.Worker, runID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.Timeouts.ProbeDeadline.D())
+	defer cancel()
+	err := w.Probe(ctx)
+	ws.mu.Lock()
+	was := ws.unresponsive
+	ws.unresponsive = err != nil
+	ws.mu.Unlock()
+	switch {
+	case err != nil && !was:
+		s.emit(ws.sessionID, runID, ws.generation, protocol.EvAgentUnresponsive, "probe_failed",
+			protocol.FailurePayload{Suspected: true, Detail: err.Error()})
+	case err == nil && was:
+		s.emit(ws.sessionID, runID, ws.generation, protocol.EvAgentRecovered, "probe_ok", nil)
+	}
+}
+
+// workerRequest serves blocking requests from worker-tools (Claude workers).
+func (s *Supervisor) workerRequest(ctx context.Context, in link.WorkerRequest) (any, error) {
+	ws, err := s.worker(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	switch in.Kind {
+	case "task_complete":
+		s.emit(ws.sessionID, ws.runID, ws.generation, protocol.EvTaskCompleted, "worker_reported",
+			protocol.TaskCompletedPayload{Summary: in.Text})
+		return link.WorkerReply{Text: "recorded"}, nil
+	case "question", "permission":
+	default:
+		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "unknown kind %q", in.Kind)
+	}
+	replyCh := make(chan adapter.Reply, 1)
+	nativeID := protocol.NewID("wt")
+	id := s.addPending(ws, in.Kind, adapter.Event{NativeID: nativeID, Text: in.Text, Options: in.Options,
+		Action: in.Action, Input: in.Input, Respond: func(r adapter.Reply) error { replyCh <- r; return nil }})
+	select {
+	case r := <-replyCh:
+		if r.Cancel {
+			return nil, protocol.Errorf(protocol.ErrQuestionClosed, "request closed without an answer")
+		}
+		return link.WorkerReply{Text: r.Text, Allow: r.Allow, Message: r.Message}, nil
+	case <-ctx.Done():
+		s.cancelPending(ws, nativeID)
+		_ = id
+		return nil, ctx.Err()
+	}
+}
+
+func exitText(st adapter.ExitStatus) string {
+	switch {
+	case st.Signal != "":
+		return "worker process was killed by signal " + st.Signal
+	case st.Code != nil:
+		return fmt.Sprintf("worker process exited with code %d", *st.Code)
+	}
+	return "worker process exited"
+}
+
+func tail(s string, n int) string {
+	if len(s) > n {
+		return s[len(s)-n:]
+	}
+	return s
+}

@@ -1,0 +1,218 @@
+// Command agentmgr is the agent manager: a manager daemon with an embedded
+// local supervisor, a standalone supervisor for remote hosts, the MCP server
+// for the controlling OMP session, and the worker-tools MCP server.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/koreychenko/agentmgr/internal/adapter"
+	"github.com/koreychenko/agentmgr/internal/adapter/claude"
+	"github.com/koreychenko/agentmgr/internal/adapter/omp"
+	"github.com/koreychenko/agentmgr/internal/config"
+	"github.com/koreychenko/agentmgr/internal/manager"
+	"github.com/koreychenko/agentmgr/internal/mcpserver"
+	"github.com/koreychenko/agentmgr/internal/protocol"
+	"github.com/koreychenko/agentmgr/internal/store"
+	"github.com/koreychenko/agentmgr/internal/supervisor"
+	"github.com/koreychenko/agentmgr/internal/workertools"
+)
+
+var version = "dev"
+
+const usage = `usage: agentmgr <command> [flags]
+
+commands:
+  serve               run the manager with an embedded local supervisor
+  supervisor          run a standalone host supervisor (remote hosts)
+  supervisor attach   bridge stdio to the local supervisor socket (ssh remote command)
+  mcp                 MCP server for the controlling OMP session (stdio)
+  worker-tools        MCP server injected into Claude workers (stdio)
+  status              print sessions known to the manager
+  version             print the version
+`
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1], os.Args[2:]); err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintln(os.Stderr, "agentmgr:", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, cmd string, args []string) error {
+	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+	cfgPath := fs.String("config", config.DefaultPath(), "config file (JSON)")
+	switch cmd {
+	case "serve":
+		_ = fs.Parse(args)
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
+			return err
+		}
+		return serve(ctx, cfg, logger())
+	case "supervisor":
+		if len(args) > 0 && args[0] == "attach" {
+			_ = fs.Parse(args[1:])
+			cfg, err := config.Load(*cfgPath)
+			if err != nil {
+				return err
+			}
+			return supervisor.Attach(ctx, cfg.SupervisorSocket, os.Stdin, os.Stdout)
+		}
+		_ = fs.Parse(args)
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
+			return err
+		}
+		return runSupervisor(ctx, cfg, logger())
+	case "mcp":
+		_ = fs.Parse(args)
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
+			return err
+		}
+		mcpserver.Version = version
+		return mcpserver.New(manager.NewClient(cfg.ManagerSocket)).Run(ctx, &mcp.StdioTransport{})
+	case "worker-tools":
+		session := fs.String("session", "", "worker session id")
+		socket := fs.String("socket", "", "supervisor socket")
+		_ = fs.Parse(args)
+		return workertools.Run(ctx, *session, *socket)
+	case "status":
+		_ = fs.Parse(args)
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
+			return err
+		}
+		list, err := manager.NewClient(cfg.ManagerSocket).ListSessions(ctx, false)
+		if err != nil {
+			return err
+		}
+		for _, s := range list {
+			fmt.Printf("%s  %-6s %-8s %-12s %-18s %s:%s\n", s.SessionID, s.AgentType, s.Host, s.Health, s.Run, s.Host, s.Cwd)
+		}
+		return nil
+	case "version":
+		fmt.Println(version)
+		return nil
+	}
+	fmt.Fprint(os.Stderr, usage)
+	return fmt.Errorf("unknown command %q", cmd)
+}
+
+func logger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+}
+
+func newSupervisor(cfg config.Config, log *slog.Logger) (*supervisor.Supervisor, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	starters := map[protocol.AgentType]adapter.Starter{
+		protocol.AgentOMP:    omp.Starter(cfg.OMPBinary),
+		protocol.AgentClaude: claude.Starter(cfg.ClaudeBinary),
+	}
+	return supervisor.New(cfg, starters, self, log.With("component", "supervisor")), nil
+}
+
+func runSupervisor(ctx context.Context, cfg config.Config, log *slog.Logger) error {
+	sup, err := newSupervisor(cfg, log)
+	if err != nil {
+		return err
+	}
+	l, err := supervisor.ListenUnix(cfg.SupervisorSocket)
+	if err != nil {
+		return err
+	}
+	log.Info("supervisor listening", "socket", cfg.SupervisorSocket)
+	return sup.Serve(ctx, l)
+}
+
+func serve(ctx context.Context, cfg config.Config, log *slog.Logger) error {
+	st, err := store.Open(ctx, cfg.DBPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	// Embedded supervisor for the local host.
+	sup, err := newSupervisor(cfg, log)
+	if err != nil {
+		return err
+	}
+	supL, err := supervisor.ListenUnix(cfg.SupervisorSocket)
+	if err != nil {
+		return err
+	}
+	go func() {
+		if err := sup.Serve(ctx, supL); err != nil {
+			log.Error("supervisor stopped", "err", err)
+		}
+	}()
+
+	svc := manager.New(st, cfg, log.With("component", "manager"))
+	if err := svc.RecordStartup(ctx); err != nil {
+		log.Error("record startup", "err", err)
+	}
+	hosts := map[string]manager.HostLink{}
+	for name, hc := range cfg.Hosts {
+		h := manager.NewHostConn(name, hc, cfg, svc, log.With("component", "hostconn"))
+		hosts[name] = h
+		go h.Run(ctx)
+	}
+	svc.SetHosts(hosts)
+
+	go func() {
+		t := time.NewTicker(time.Hour)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if n, err := st.Prune(ctx, time.Now(), 14*24*time.Hour); err != nil {
+					log.Error("prune", "err", err)
+				} else if n > 0 {
+					log.Info("pruned events", "count", n)
+				}
+			}
+		}
+	}()
+
+	l, err := supervisor.ListenUnix(cfg.ManagerSocket)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: manager.NewHandler(svc, log.With("component", "api")), ReadHeaderTimeout: 10 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return ctx }}
+	go func() {
+		<-ctx.Done()
+		shut, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shut)
+	}()
+	log.Info("manager listening", "socket", cfg.ManagerSocket, "db", cfg.DBPath, "version", version)
+	if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}

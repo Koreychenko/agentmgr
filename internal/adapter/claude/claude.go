@@ -1,0 +1,215 @@
+// Package claude drives `claude -p` in stream-json mode. Questions,
+// permissions and explicit task completion arrive through the agentmgr
+// worker-tools MCP server (see internal/workertools), which talks to the
+// supervisor directly; this adapter handles the process and its stdout.
+package claude
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+
+	"github.com/google/uuid"
+
+	"github.com/koreychenko/agentmgr/internal/adapter"
+	"github.com/koreychenko/agentmgr/internal/link"
+	"github.com/koreychenko/agentmgr/internal/protocol"
+)
+
+// MCPServerName is the name under which worker-tools is registered in the worker.
+const MCPServerName = "agentmgr"
+
+// Starter returns an adapter.Starter using the given claude binary.
+func Starter(binary string) adapter.Starter {
+	return func(ctx context.Context, spec adapter.StartSpec) (adapter.Worker, error) {
+		return start(binary, spec)
+	}
+}
+
+type worker struct {
+	proc    *adapter.Proc
+	em      *adapter.Emitter
+	cfgPath string
+
+	mu        sync.Mutex
+	nextReq   int
+	interrupt bool
+	ready     bool // touched only by the reader goroutine
+}
+
+func start(binary string, spec adapter.StartSpec) (*worker, error) {
+	cfg := map[string]any{"mcpServers": map[string]any{
+		MCPServerName: map[string]any{
+			"command": spec.SelfBinary,
+			"args":    []string{"worker-tools", "--session", spec.SessionID, "--socket", spec.SupervisorSocket},
+		},
+	}}
+	dir, err := os.MkdirTemp("", "agentmgr-claude-")
+	if err != nil {
+		return nil, err
+	}
+	cfgPath := filepath.Join(dir, "mcp.json")
+	b, _ := json.Marshal(cfg)
+	if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+		return nil, err
+	}
+	sessionUUID := uuid.NewString()
+	cmd := exec.Command(binary, "-p",
+		"--input-format", "stream-json",
+		"--output-format", "stream-json",
+		"--verbose",
+		"--session-id", sessionUUID,
+		"--mcp-config", cfgPath,
+		"--permission-prompt-tool", "mcp__"+MCPServerName+"__permission_prompt",
+		"--allowedTools", "mcp__"+MCPServerName+"__ask_controller,mcp__"+MCPServerName+"__report_task_complete",
+		"--append-system-prompt", "You run as a background worker supervised by a controlling agent. "+
+			"When you need a decision or information from the user, call the mcp__agentmgr__ask_controller tool and wait for the answer; do not ask in plain text. "+
+			"When the whole delegated task is finished, call mcp__agentmgr__report_task_complete with a short summary.",
+	)
+	cmd.Dir = spec.Cwd
+	cmd.Env = append(os.Environ(), "AGENTMGR_WORKER=1", "AGENTMGR_SESSION_ID="+spec.SessionID)
+	p, err := adapter.StartProc(cmd)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, fmt.Errorf("start claude: %w", err)
+	}
+	w := &worker{proc: p, em: adapter.NewEmitter(), cfgPath: dir}
+	go w.read()
+	if err := w.Send(context.Background(), spec.Prompt, protocol.DeliverQueue); err != nil {
+		w.Kill(syscall.SIGKILL)
+		return nil, err
+	}
+	return w, nil
+}
+
+func (w *worker) PID() int                     { return w.proc.PID() }
+func (w *worker) Events() <-chan adapter.Event { return w.em.C() }
+func (w *worker) Exit() adapter.ExitStatus     { return w.proc.Exit() }
+func (w *worker) Kill(sig syscall.Signal)      { w.proc.Kill(sig) }
+func (w *worker) Close() error                 { return w.proc.Stdin.Close() }
+
+func (w *worker) Capabilities() map[string]protocol.Capability {
+	return map[string]protocol.Capability{
+		"questions":       protocol.CapSupported,
+		"permissions":     protocol.CapSupported,
+		"interrupt":       protocol.CapSupported,
+		"probe":           protocol.CapUnsupported,
+		"steer":           protocol.CapUnsupported,
+		"task_completion": protocol.CapSupported,
+	}
+}
+
+func (w *worker) Send(_ context.Context, text string, d protocol.DeliveryPolicy) error {
+	if d == protocol.DeliverSteer {
+		return protocol.Errorf(protocol.ErrCapabilityUnsupported, "claude adapter cannot steer a running turn")
+	}
+	return w.proc.WriteJSON(map[string]any{
+		"type":    "user",
+		"message": map[string]any{"role": "user", "content": text},
+	})
+}
+
+func (w *worker) Interrupt(_ context.Context) error {
+	w.mu.Lock()
+	w.nextReq++
+	id := fmt.Sprintf("am_int_%d", w.nextReq)
+	w.interrupt = true
+	w.mu.Unlock()
+	return w.proc.WriteJSON(map[string]any{
+		"type": "control_request", "request_id": id,
+		"request": map[string]any{"subtype": "interrupt"},
+	})
+}
+
+func (w *worker) Probe(context.Context) error { return adapter.ErrUnsupported }
+
+type streamFrame struct {
+	Type      string          `json:"type"`
+	Subtype   string          `json:"subtype"`
+	SessionID string          `json:"session_id"`
+	Result    string          `json:"result"`
+	IsError   bool            `json:"is_error"`
+	Message   json.RawMessage `json:"message"`
+	Errors    []string        `json:"errors"`
+}
+
+func (w *worker) read() {
+	_ = link.ScanJSONL(w.proc.Stdout, link.MaxLine, func(line []byte) {
+		var f streamFrame
+		if json.Unmarshal(line, &f) != nil {
+			return
+		}
+		w.handle(f)
+	}, nil)
+	w.proc.Wait()
+	_ = os.RemoveAll(w.cfgPath)
+	w.em.Close()
+}
+
+func (w *worker) handle(f streamFrame) {
+	switch f.Type {
+	case "system":
+		if f.Subtype == "init" && !w.ready {
+			w.ready = true // init repeats on every turn; report readiness once
+			w.em.Emit(adapter.Event{Kind: adapter.Ready, NativeSessionID: f.SessionID})
+		}
+	case "assistant":
+		w.em.Emit(adapter.Event{Kind: adapter.Progress})
+		if hasBlock(f.Message, "tool_use") {
+			w.em.Emit(adapter.Event{Kind: adapter.ToolStart})
+		}
+	case "user":
+		if hasBlock(f.Message, "tool_result") {
+			w.em.Emit(adapter.Event{Kind: adapter.ToolEnd})
+		}
+	case "result":
+		w.mu.Lock()
+		interrupted := w.interrupt
+		w.interrupt = false
+		w.mu.Unlock()
+		switch {
+		case interrupted:
+			w.em.Emit(adapter.Event{Kind: adapter.RunCancelled, Text: f.Result})
+		case f.IsError || (f.Subtype != "" && f.Subtype != "success"):
+			w.em.Emit(adapter.Event{Kind: adapter.RunFailed, Text: firstNonEmpty(f.Result, strings.Join(f.Errors, "; "), f.Subtype)})
+		default:
+			w.em.Emit(adapter.Event{Kind: adapter.RunCompleted, Text: f.Result})
+		}
+	}
+}
+
+func hasBlock(msg json.RawMessage, typ string) bool {
+	var m struct {
+		Content json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal(msg, &m) != nil {
+		return false
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(m.Content, &blocks) != nil {
+		return false
+	}
+	for _, b := range blocks {
+		if b.Type == typ {
+			return true
+		}
+	}
+	return false
+}
+
+func firstNonEmpty(ss ...string) string {
+	for _, s := range ss {
+		if s != "" {
+			return s
+		}
+	}
+	return ""
+}
