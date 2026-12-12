@@ -20,6 +20,7 @@ import (
 
 	"github.com/koreychenko/agentmgr/internal/adapter"
 	"github.com/koreychenko/agentmgr/internal/adapter/claude"
+	"github.com/koreychenko/agentmgr/internal/adapter/codex"
 	"github.com/koreychenko/agentmgr/internal/adapter/omp"
 	"github.com/koreychenko/agentmgr/internal/config"
 	"github.com/koreychenko/agentmgr/internal/manager"
@@ -130,6 +131,7 @@ func newSupervisor(cfg config.Config, log *slog.Logger) (*supervisor.Supervisor,
 	starters := map[protocol.AgentType]adapter.Starter{
 		protocol.AgentOMP:    omp.Starter(cfg.OMPBinary),
 		protocol.AgentClaude: claude.Starter(cfg.ClaudeBinary),
+		protocol.AgentCodex:  codex.Starter(cfg.CodexBinary, cfg.CodexArgs...),
 	}
 	return supervisor.New(cfg, starters, self, log.With("component", "supervisor")), nil
 }

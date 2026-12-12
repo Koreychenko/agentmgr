@@ -61,14 +61,17 @@ type Timeouts struct {
 
 // Config is the whole configuration.
 type Config struct {
-	ManagerSocket    string          `json:"manager_socket"`
-	SupervisorSocket string          `json:"supervisor_socket"`
-	DBPath           string          `json:"db_path"`
-	OMPBinary        string          `json:"omp_binary"`
-	ClaudeBinary     string          `json:"claude_binary"`
-	ResultInline     int             `json:"result_inline"`
-	Hosts            map[string]Host `json:"hosts"`
-	Timeouts         Timeouts        `json:"timeouts"`
+	ManagerSocket    string `json:"manager_socket"`
+	SupervisorSocket string `json:"supervisor_socket"`
+	DBPath           string `json:"db_path"`
+	OMPBinary        string `json:"omp_binary"`
+	ClaudeBinary     string `json:"claude_binary"`
+	CodexBinary      string `json:"codex_binary"`
+	// CodexArgs are extra `codex app-server` arguments, e.g. ["-c", "approvals_reviewer=\"user\""].
+	CodexArgs    []string        `json:"codex_args,omitempty"`
+	ResultInline int             `json:"result_inline"`
+	Hosts        map[string]Host `json:"hosts"`
+	Timeouts     Timeouts        `json:"timeouts"`
 }
 
 // Default returns the built-in configuration.
@@ -88,6 +91,7 @@ func Default() Config {
 		DBPath:           filepath.Join(state, "agentmgr", "manager.db"),
 		OMPBinary:        "omp",
 		ClaudeBinary:     "claude",
+		CodexBinary:      "codex",
 		ResultInline:     16 << 10,
 		Hosts: map[string]Host{
 			"local":   {Kind: "local"},

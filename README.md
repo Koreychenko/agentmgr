@@ -1,6 +1,6 @@
 # agentmgr — менеджер фоновых агентов (прототип)
 
-Главная сессия OMP запускает фоновые сессии OMP и Claude Code (локально или на Rainbow) через MCP и
+Главная сессия OMP запускает фоновые сессии OMP, Claude Code и Codex (локально или на Rainbow) через MCP и
 **автоматически** получает в ту же сессию их вопросы, запросы разрешений, результаты и сбои — без
 polling'а и без tmux/scraping терминала.
 
@@ -15,7 +15,8 @@ polling'а и без tmux/scraping терминала.
                                ▼                          ▼
                     local supervisor            `agentmgr supervisor` на Rainbow (systemd --user)
                      ├─ omp --mode rpc            ├─ omp --mode rpc
-                     └─ claude -p stream-json     └─ claude -p stream-json (+ worker-tools MCP)
+                     ├─ claude -p stream-json     ├─ claude -p stream-json (+ worker-tools MCP)
+                     └─ codex app-server          └─ codex app-server
 ```
 
 ## Установка
@@ -42,18 +43,26 @@ Receiver подхватывается **новыми** сессиями OMP; у�
 
 ## Как устроено
 
-- **Вопросы.** OMP-воркер получает host-tool `ask_controller` (RPC `set_host_tools`); Claude-воркер —
-  MCP-инструмент `ask_controller` из `agentmgr worker-tools`. Интерактивные UI-запросы OMP
+- **Вопросы.** OMP-воркер получает host-tool `ask_controller` (RPC `set_host_tools`); Codex-воркер —
+  dynamic tool `ask_controller` (`thread/start{dynamicTools}`, нужен `experimentalApi`); Claude-воркер —
+  MCP-инструмент `ask_controller` из `agentmgr worker-tools`. Собственный `request_user_input` Codex
+  тоже становится вопросом. Интерактивные UI-запросы OMP
   (`select/input/editor` → вопрос, `confirm` → разрешение) тоже доставляются.
-- **Разрешения Claude** идут через `--permission-prompt-tool` → `permission.required`; решение принимает
-  только управляющий агент (`resolve_permission`), ничего не подтверждается автоматически.
+- **Разрешения.** Claude: `--permission-prompt-tool`; Codex: запросы `item/commandExecution|fileChange|
+  permissions/requestApproval` и `mcpServer/elicitation/request`; OMP: `confirm`. Всё это →
+  `permission.required`; решение принимает только управляющий агент (`resolve_permission`).
+  Политику прав (что вообще спрашивать) задаёт конфиг самого агента в проекте/`~/.codex`/`.claude`.
+  Внимание: если в `~/.codex/config.toml` стоит `approvals_reviewer = "auto_review"`, Codex одобряет
+  запросы своим ревьюером и они до управляющего не доходят; чтобы их получать, задайте в конфиге
+  agentmgr `"codex_args": ["-c", "approvals_reviewer=\"user\""]`.
 - **Конец выполнения.** OMP: `prompt_result{status, sessionSettled:true}` (учитывает продолжения и
-  подагентов). Claude: кадр `result`. `task.completed` — только по явному `report_task_complete`;
+  подагентов). Claude: кадр `result`. Codex: `turn/completed`; сообщения в очереди (`send_message` во время хода)
+  запускают следующий ход того же выполнения, поэтому выполнение завершается один раз. `task.completed` — только по явному `report_task_complete`;
   иначе итог поручения `unknown`.
 - **Сбои.** supervisor видит выход процесса (`agent.crashed` + `run.failed`, exit code/signal);
   watchdog (отдельная горутина, только таймстемпы): `session.start_failed` по startup-deadline,
   `run.stalled` (подозрение) по отсутствию прогресса — ожидание ввода таймер не запускает, активный
-  инструмент имеет отдельный deadline; `agent.unresponsive` по `get_state`-probe (только OMP).
+  инструмент имеет отдельный deadline; `agent.unresponsive` по probe (OMP `get_state`, Codex `thread/read`).
   Потеря связи с хостом → `agent.unreachable` (состояние процессов неизвестно), после
   переподключения — сверка snapshot → `agent.recovered` либо `agent.crashed{supervisor_restarted}`.
 - **Доставка.** Событие сначала пишется в SQLite, потом уходит в SSE. Receiver: значимые события —
@@ -71,6 +80,8 @@ Receiver подхватывается **новыми** сессиями OMP; у�
   Рестарт supervisor'а завершает его воркеров (`KillMode=control-group`).
 - Журнал supervisor'а в памяти: события хоста, не подтверждённые менеджером, теряются при рестарте
   supervisor'а (вместе с воркерами).
+- Codex: если процесс `codex app-server` убит `kill -9`, запущенная им в песочнице команда может
+  доработать сама (она в своей сессии); штатное закрытие такого не оставляет.
 - Claude: `probe` не поддерживается (зависание определяется только по deadline фазы), `steer` — нет.
 - На Rainbow `Linger=no`: без активной сессии пользователя `systemd --user` (и supervisor) может
   остановиться — при необходимости `loginctl enable-linger`.

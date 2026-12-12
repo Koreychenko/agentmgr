@@ -112,8 +112,8 @@ func (s *Service) host(name string) (HostLink, error) {
 
 // StartSession accepts a new worker session and asks the host to launch it.
 func (s *Service) StartSession(ctx context.Context, req protocol.StartSessionRequest) (protocol.StartSessionResponse, error) {
-	if req.AgentType != protocol.AgentOMP && req.AgentType != protocol.AgentClaude {
-		return protocol.StartSessionResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "agent_type must be omp or claude")
+	if req.AgentType != protocol.AgentOMP && req.AgentType != protocol.AgentClaude && req.AgentType != protocol.AgentCodex {
+		return protocol.StartSessionResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "agent_type must be omp, claude or codex")
 	}
 	if !filepath.IsAbs(req.Cwd) {
 		return protocol.StartSessionResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "cwd must be an absolute path")
