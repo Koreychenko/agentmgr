@@ -23,12 +23,20 @@ type HostLink interface {
 	Call(ctx context.Context, op string, body, out any) error
 }
 
+// hostStatus is implemented by host links that know their connection state.
+type hostStatus interface {
+	Status() protocol.HostView
+}
+
 // Service is the manager core.
 type Service struct {
-	st    *store.Store
-	cfg   config.Config
-	log   *slog.Logger
-	hosts map[string]HostLink
+	st  *store.Store
+	cfg config.Config
+	log *slog.Logger
+
+	hmu      sync.RWMutex
+	hosts    map[string]HostLink
+	reloader func() (protocol.HostsReload, error)
 
 	mu     sync.Mutex
 	notify chan struct{}
@@ -40,7 +48,56 @@ func New(st *store.Store, cfg config.Config, log *slog.Logger) *Service {
 }
 
 // SetHosts installs host links (called once at startup).
-func (s *Service) SetHosts(h map[string]HostLink) { s.hosts = h }
+func (s *Service) SetHosts(h map[string]HostLink) {
+	s.hmu.Lock()
+	defer s.hmu.Unlock()
+	s.hosts = h
+}
+
+// AddHost attaches one more host link; false if the name is taken.
+func (s *Service) AddHost(name string, h HostLink) bool {
+	s.hmu.Lock()
+	defer s.hmu.Unlock()
+	if _, ok := s.hosts[name]; ok {
+		return false
+	}
+	s.hosts[name] = h
+	return true
+}
+
+// SetHostsReloader installs the function that re-reads the hosts configuration.
+func (s *Service) SetHostsReloader(fn func() (protocol.HostsReload, error)) {
+	s.hmu.Lock()
+	defer s.hmu.Unlock()
+	s.reloader = fn
+}
+
+// ReloadHosts connects hosts added to the configuration since startup.
+func (s *Service) ReloadHosts(context.Context) (protocol.HostsReload, error) {
+	s.hmu.RLock()
+	fn := s.reloader
+	s.hmu.RUnlock()
+	if fn == nil {
+		return protocol.HostsReload{}, protocol.Errorf(protocol.ErrInternal, "hosts reload is not available")
+	}
+	return fn()
+}
+
+// Hosts lists the configured hosts with their link state, by name.
+func (s *Service) Hosts(context.Context) (protocol.HostsView, error) {
+	s.hmu.RLock()
+	defer s.hmu.RUnlock()
+	out := protocol.HostsView{Hosts: []protocol.HostView{}}
+	for name, h := range s.hosts {
+		v := protocol.HostView{Name: name}
+		if st, ok := h.(hostStatus); ok {
+			v = st.Status()
+		}
+		out.Hosts = append(out.Hosts, v)
+	}
+	sort.Slice(out.Hosts, func(i, j int) bool { return out.Hosts[i].Name < out.Hosts[j].Name })
+	return out, nil
+}
 
 // Changed returns a channel closed on the next appended event.
 func (s *Service) Changed() <-chan struct{} {
@@ -104,7 +161,9 @@ func command[T any](ctx context.Context, s *Service, commandID, kind string, pay
 }
 
 func (s *Service) host(name string) (HostLink, error) {
+	s.hmu.RLock()
 	h, ok := s.hosts[name]
+	s.hmu.RUnlock()
 	if !ok {
 		return nil, protocol.Errorf(protocol.ErrHostUnknown, "unknown host %q", name)
 	}
@@ -448,11 +507,17 @@ func (s *Service) GetSession(ctx context.Context, id string) (protocol.SessionVi
 // Quota asks every host (or only host) for its subscription quota. A host that
 // cannot answer gets a report with the error.
 func (s *Service) Quota(ctx context.Context, host string) (protocol.QuotaView, error) {
-	names := make([]string, 0, len(s.hosts))
-	for name := range s.hosts {
+	s.hmu.RLock()
+	links := map[string]HostLink{}
+	for name, h := range s.hosts {
 		if host == "" || name == host {
-			names = append(names, name)
+			links[name] = h
 		}
+	}
+	s.hmu.RUnlock()
+	names := make([]string, 0, len(links))
+	for name := range links {
+		names = append(names, name)
 	}
 	if len(names) == 0 {
 		return protocol.QuotaView{}, protocol.Errorf(protocol.ErrHostUnknown, "unknown host %q", host)
@@ -465,7 +530,7 @@ func (s *Service) Quota(ctx context.Context, host string) (protocol.QuotaView, e
 		go func() {
 			defer wg.Done()
 			var reps []protocol.QuotaReport
-			if err := s.hosts[name].Call(ctx, link.OpQuota, nil, &reps); err != nil {
+			if err := links[name].Call(ctx, link.OpQuota, nil, &reps); err != nil {
 				reps = []protocol.QuotaReport{{Error: "host did not answer: " + err.Error()}}
 			}
 			for j := range reps {

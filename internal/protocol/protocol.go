@@ -262,7 +262,7 @@ func CodeOf(err error) ErrorCode {
 type StartSessionRequest struct {
 	CommandID string    `json:"command_id" jsonschema:"unique idempotency key; reuse the same value when retrying"`
 	AgentType AgentType `json:"agent_type" jsonschema:"omp, claude or codex"`
-	Host      string    `json:"host" jsonschema:"configured host name, e.g. local or rainbow"`
+	Host      string    `json:"host" jsonschema:"host name as list_hosts shows it; local is this machine"`
 	Cwd       string    `json:"cwd" jsonschema:"absolute working directory on that host"`
 	Prompt    string    `json:"prompt" jsonschema:"initial task for the worker"`
 }
@@ -329,6 +329,25 @@ type SessionView struct {
 	Actions         []string            `json:"actions,omitempty"`
 	Closed          bool                `json:"closed"`
 	Usage           *Usage              `json:"usage,omitempty"`
+}
+
+// HostView is a configured worker host and the state of its link.
+type HostView struct {
+	Name          string     `json:"name"`
+	Kind          string     `json:"kind" jsonschema:"local or ssh"`
+	SSHTarget     string     `json:"ssh_target,omitempty"`
+	Connected     bool       `json:"connected"`
+	LastContactAt *time.Time `json:"last_contact_at,omitempty"`
+}
+
+type HostsView struct {
+	Hosts []HostView `json:"hosts"`
+}
+
+// HostsReload reports what a reload of the hosts configuration changed.
+type HostsReload struct {
+	Added         []string `json:"added,omitempty"`
+	RestartNeeded []string `json:"restart_needed,omitempty" jsonschema:"hosts removed or changed in the config: they take effect when the manager restarts"`
 }
 
 // QuotaLimit is one rate-limit window of a subscription.

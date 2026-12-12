@@ -1,34 +1,83 @@
 # agentmgr — менеджер фоновых агентов (прототип)
 
-Главная сессия OMP запускает фоновые сессии OMP, Claude Code и Codex (локально или на Rainbow) через MCP и
+Управляющая сессия (OMP, Claude Code или Codex) запускает фоновые сессии OMP, Claude Code и Codex — на этой
+машине или на удалённых Linux-хостах по ssh — через MCP и
 **автоматически** получает в ту же сессию их вопросы, запросы разрешений, результаты и сбои — без
 polling'а и без tmux/scraping терминала.
 
 Дизайн: `docs/superpowers/specs/2026-12-11-agent-manager-design.md`.
 
 ```text
-главный OMP ── MCP stdio (`agentmgr mcp`) ─────┐
-     └── receiver-extension ── SSE + ack ──────┤  unix socket 0600
+управляющая сессия ── MCP-инструменты ──────────┐
+     └── события (расширение / хуки / мост) ───┤  unix socket 0600
                                                ▼
-                         `agentmgr serve` (manager, SQLite, embedded local supervisor)
-                               │ unix socket              │ ssh rainbow agentmgr supervisor attach
-                               ▼                          ▼
-                    local supervisor            `agentmgr supervisor` на Rainbow (systemd --user)
-                     ├─ omp --mode rpc            ├─ omp --mode rpc
-                     ├─ claude -p stream-json     ├─ claude -p stream-json (+ worker-tools MCP)
-                     └─ codex app-server          └─ codex app-server
+                 `agentmgr serve` (manager, SQLite, встроенный локальный supervisor)
+                   │ unix socket          │ ssh <host-a> agentmgr supervisor attach   │ ssh <host-b> …
+                   ▼                      ▼                                           ▼
+          локальный supervisor    `agentmgr supervisor` на host-a       `agentmgr supervisor` на host-b
+           ├─ omp --mode rpc        (systemd --user)                      (systemd --user)
+           ├─ claude -p stream-json  ├─ omp / claude / codex               ├─ omp / claude / codex
+           └─ codex app-server       …                                     …
 ```
 
 ## Установка
 
+Нужны Linux с `systemd --user`, Go 1.26 и хотя бы один из агентов (`omp`, `claude`, `codex`) в `PATH`.
+
 ```bash
 make install-local     # бинарник в ~/.local/bin, менеджер как systemd --user сервис
-make install-remote    # supervisor на Rainbow (REMOTE=rainbow по умолчанию)
 ```
 
-Конфиг (необязательно): `~/.config/agentmgr/config.json`, например
-`{"hosts":{"rainbow":{"kind":"ssh","ssh_target":"rainbow"}},"timeouts":{"host_loss":"45s"}}`.
-Хосты по умолчанию: `local` и `rainbow`.
+После этого доступен хост `local` — эта машина. Конфиг необязателен: `~/.config/agentmgr/config.json`
+(любое поле, которого нет в файле, берётся по умолчанию), например `{"timeouts":{"host_loss":"45s"}}`.
+
+## Удалённые хосты
+
+Воркеры можно запускать на любом числе удалённых Linux-хостов. Правило одно: **на каждом удалённом хосте
+работает свой `agentmgr supervisor` (сервис `systemd --user`), а менеджер на вашей машине держит с каждым
+из них ssh-подключение** (`ssh <цель> agentmgr supervisor attach`). Воркеры принадлежат supervisor'у своего
+хоста, поэтому переживают обрывы связи и рестарт менеджера.
+
+Что нужно от хоста:
+
+- Linux x86_64 или arm64 с `systemd --user`;
+- вход по ssh **без пароля** (ключ или ssh-agent): `ssh <цель> true` должен проходить без вопросов;
+- установленные на хосте агенты (`omp`, `claude`, `codex`) с их собственными логинами и настройками —
+  agentmgr их не ставит и не настраивает.
+
+Подключение — одной командой, имя хоста вы выбираете сами (оно же `host` в `start_session`):
+
+```bash
+make install-remote HOST=devbox                    # ssh-цель = имя хоста (алиас из ~/.ssh/config)
+make install-remote HOST=gpu SSH=me@10.0.0.7       # другая ssh-цель
+```
+
+`make install-remote` собирает agentmgr под архитектуру хоста и вызывает `agentmgr host add`, который:
+
+1. проверяет ssh и определяет ОС и архитектуру хоста;
+2. копирует бинарник в `~/.local/bin/agentmgr` на хосте и ставит сервис `agentmgr-supervisor`;
+3. проверяет, какие агенты видны supervisor'у, и включён ли linger (без него `systemd --user` и воркеры
+   останавливаются, когда вы выходите из всех сессий на хосте: `sudo loginctl enable-linger <user>`);
+4. добавляет хост в `~/.config/agentmgr/config.json`;
+5. просит работающий менеджер подключиться — без рестарта, локальные воркеры не страдают.
+
+Если архитектура хоста совпадает с вашей, можно без make: `agentmgr host add devbox [-ssh me@host]`.
+Повторный `host add` обновляет бинарник на хосте (откажется, если на хосте открыты сессии; `-force`
+завершит их воркеров).
+
+```bash
+agentmgr host list                          # хосты и состояние подключения (то же — инструмент list_hosts)
+agentmgr host remove devbox [-uninstall]    # убрать из конфига (и удалить supervisor с хоста)
+```
+
+Удаление или изменение хоста вступает в силу после рестарта менеджера
+(`systemctl --user restart agentmgr-manager`; локальные воркеры при этом завершаются).
+
+Запись хоста в конфиге: `{"hosts":{"devbox":{"kind":"ssh"},"gpu":{"kind":"ssh","ssh_target":"me@10.0.0.7"}}}`;
+`ssh_target` по умолчанию равен имени, `remote_binary` — `.local/bin/agentmgr`.
+
+Один supervisor обслуживает один менеджер: не подключайте один и тот же хост (и пользователя на нём) к двум
+менеджерам — у supervisor'а общий журнал событий, и они будут подтверждать события друг за друга.
 
 ## Управляющая сессия
 
@@ -68,7 +117,7 @@ agentmgr codex [аргументы codex]
 ## MCP-инструменты
 
 `start_session`, `list_sessions`, `get_session`, `send_message`, `answer_question`, `resolve_permission`,
-`interrupt_run`, `close_session`, `get_result`, `get_events`, `get_quota`. Все команды с побочными эффектами
+`interrupt_run`, `close_session`, `get_result`, `get_events`, `list_hosts`, `get_quota`. Все команды с побочными эффектами
 идемпотентны по `command_id` (повтор → прежний исход, другой payload → `command_conflict`).
 Ответ на закрытый/чужой/устаревший вопрос → `question_closed`; ответ и отзыв вопроса воркером решаются
 одной атомарной транзакцией SQLite.
@@ -121,15 +170,15 @@ agentmgr codex [аргументы codex]
 
 - Один управляющий: любой, кто подключён к сокету менеджера, — управляющий (доступ = права 0600).
 - Локальный supervisor встроен в менеджер: **рестарт менеджера завершает локальных воркеров** (о них
-  приходит честный `agent.crashed{supervisor_restarted}`). Воркеры на Rainbow рестарт менеджера переживают.
+  приходит честный `agent.crashed{supervisor_restarted}`). Воркеры на удалённых хостах рестарт менеджера переживают.
   Рестарт supervisor'а завершает его воркеров (`KillMode=control-group`).
 - Журнал supervisor'а в памяти: события хоста, не подтверждённые менеджером, теряются при рестарте
   supervisor'а (вместе с воркерами).
 - Codex: если процесс `codex app-server` убит `kill -9`, запущенная им в песочнице команда может
   доработать сама (она в своей сессии); штатное закрытие такого не оставляет.
 - Claude: `probe` не поддерживается (зависание определяется только по deadline фазы), `steer` — нет.
-- На Rainbow `Linger=no`: без активной сессии пользователя `systemd --user` (и supervisor) может
-  остановиться — при необходимости `loginctl enable-linger`.
+- Удалённые хосты: только Linux с `systemd --user`. Новый хост подключается без рестарта менеджера,
+  удалённый или изменённый — после рестарта.
 
 ## Разработка
 

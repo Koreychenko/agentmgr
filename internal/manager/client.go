@@ -121,6 +121,16 @@ func (c *Client) Events(ctx context.Context, after int64, limit int) (out []prot
 	return
 }
 
+func (c *Client) Hosts(ctx context.Context) (out protocol.HostsView, err error) {
+	err = c.do(ctx, http.MethodGet, "/v1/hosts", nil, &out)
+	return
+}
+
+func (c *Client) ReloadHosts(ctx context.Context) (out protocol.HostsReload, err error) {
+	err = c.do(ctx, http.MethodPost, "/v1/hosts/reload", nil, &out)
+	return
+}
+
 func (c *Client) Quota(ctx context.Context, host string) (out protocol.QuotaView, err error) {
 	err = c.do(ctx, http.MethodGet, "/v1/quota?host="+url.QueryEscape(host), nil, &out)
 	return

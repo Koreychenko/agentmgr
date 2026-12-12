@@ -9,10 +9,14 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"reflect"
+	"slices"
+	"sync"
 	"syscall"
 	"time"
 
@@ -47,6 +51,7 @@ commands:
   claude-wait         event waiter run by the hooks of "agentmgr claude" (internal)
   tools               print the controller tool definitions (JSON)
   call <tool>         run a controller tool with JSON arguments from stdin
+  host add|remove|list  manage remote worker hosts (ssh)
   status              print sessions known to the manager
   version             print the version
 `
@@ -74,7 +79,7 @@ func run(ctx context.Context, cmd string, args []string) error {
 		if err != nil {
 			return err
 		}
-		return serve(ctx, cfg, logger())
+		return serve(ctx, cfg, *cfgPath, logger())
 	case "supervisor":
 		if len(args) > 0 && args[0] == "attach" {
 			_ = fs.Parse(args[1:])
@@ -151,6 +156,8 @@ func run(ctx context.Context, cmd string, args []string) error {
 		}
 		mcpserver.Version = version
 		return callTool(ctx, cfg, fs.Arg(0), os.Stdin, os.Stdout)
+	case "host":
+		return hostCmd(ctx, config.DefaultPath(), args)
 	case "status":
 		_ = fs.Parse(args)
 		cfg, err := config.Load(*cfgPath)
@@ -203,7 +210,7 @@ func runSupervisor(ctx context.Context, cfg config.Config, log *slog.Logger) err
 	return sup.Serve(ctx, l)
 }
 
-func serve(ctx context.Context, cfg config.Config, log *slog.Logger) error {
+func serve(ctx context.Context, cfg config.Config, cfgPath string, log *slog.Logger) error {
 	st, err := store.Open(ctx, cfg.DBPath)
 	if err != nil {
 		return err
@@ -236,6 +243,43 @@ func serve(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		go h.Run(ctx)
 	}
 	svc.SetHosts(hosts)
+	// Hosts added to the config later are connected on request (agentmgr host
+	// add); removing or changing one needs a restart, which would also end
+	// the local workers.
+	var reloadMu sync.Mutex
+	known := maps.Clone(cfg.Hosts)
+	svc.SetHostsReloader(func() (protocol.HostsReload, error) {
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
+		fresh, err := config.Load(cfgPath)
+		if err != nil {
+			return protocol.HostsReload{}, protocol.Errorf(protocol.ErrInvalidArgument, "%v", err)
+		}
+		var out protocol.HostsReload
+		for name, hc := range fresh.Hosts {
+			old, ok := known[name]
+			switch {
+			case !ok:
+				h := manager.NewHostConn(name, hc, cfg, svc, log.With("component", "hostconn"))
+				if svc.AddHost(name, h) {
+					known[name] = hc
+					go h.Run(ctx)
+					out.Added = append(out.Added, name)
+					log.Info("host added", "host", name)
+				}
+			case !reflect.DeepEqual(old, hc):
+				out.RestartNeeded = append(out.RestartNeeded, name)
+			}
+		}
+		for name := range known {
+			if _, ok := fresh.Hosts[name]; !ok {
+				out.RestartNeeded = append(out.RestartNeeded, name)
+			}
+		}
+		slices.Sort(out.Added)
+		slices.Sort(out.RestartNeeded)
+		return out, nil
+	})
 
 	go func() {
 		t := time.NewTicker(time.Hour)

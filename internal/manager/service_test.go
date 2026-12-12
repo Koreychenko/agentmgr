@@ -296,3 +296,21 @@ func TestUsageShownButNotJournaled(t *testing.T) {
 		t.Fatalf("latest snapshot not kept: %+v", v.Usage)
 	}
 }
+
+func TestHostsListedAndAdded(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	if !svc.AddHost("devbox", &fakeHost{}) || svc.AddHost("devbox", &fakeHost{}) {
+		t.Fatal("AddHost must add a new name once")
+	}
+	hosts, err := svc.Hosts(ctx)
+	if err != nil || len(hosts.Hosts) != 2 || hosts.Hosts[0].Name != "devbox" || hosts.Hosts[1].Name != "local" {
+		t.Fatalf("hosts = %+v, %v", hosts, err)
+	}
+	if _, err := svc.StartSession(ctx, protocol.StartSessionRequest{CommandID: "c-dev", AgentType: protocol.AgentOMP, Host: "devbox", Cwd: "/w", Prompt: "x"}); err != nil {
+		t.Fatalf("start on added host: %v", err)
+	}
+	if _, err := svc.Quota(ctx, "nope"); protocol.CodeOf(err) != protocol.ErrHostUnknown {
+		t.Fatalf("quota for unknown host: %v", err)
+	}
+}

@@ -2,13 +2,13 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Go-сервис `agentmgr` (manager + host supervisor + MCP-шим + worker-tools) и OMP receiver-extension, которые запускают OMP/Claude Code worker'ов локально и на Rainbow и доставляют их события в главную OMP-сессию.
+**Goal:** Go-сервис `agentmgr` (manager + host supervisor + MCP-шим + worker-tools) и OMP receiver-extension, которые запускают OMP/Claude Code worker'ов локально и на удалённом хосте и доставляют их события в главную OMP-сессию.
 
-**Architecture:** Один бинарник `agentmgr` с подкомандами. Manager (локально, systemd --user) хранит состояние и журнал в SQLite и отдаёт SSE-поток receiver'у; supervisor (по одному на хост, systemd --user) держит worker-процессы через адаптеры и общается с manager'ом JSONL-протоколом по unix socket (локально) или через `ssh rainbow agentmgr supervisor attach`. MCP-шим (stdio) транслирует команды главного OMP в HTTP API manager'а.
+**Architecture:** Один бинарник `agentmgr` с подкомандами. Manager (локально, systemd --user) хранит состояние и журнал в SQLite и отдаёт SSE-поток receiver'у; supervisor (по одному на хост, systemd --user) держит worker-процессы через адаптеры и общается с manager'ом JSONL-протоколом по unix socket (локально) или через `ssh <host> agentmgr supervisor attach`. MCP-шим (stdio) транслирует команды главного OMP в HTTP API manager'а.
 
 **Tech Stack:** Go 1.26, `log/slog`, `net/http` (unix socket), `modernc.org/sqlite`, `github.com/modelcontextprotocol/go-sdk`, `github.com/BurntSushi/toml`, `github.com/google/uuid` (v7), `golang.org/x/sync/errgroup`; receiver — TypeScript, тесты `bun test`.
 
-**Spec:** `docs/superpowers/specs/2026-12-11-agent-manager-design.md` (дизайн) + `~/Obsidian/Knowledge/Domains/Common/Agent Manager Specification.md` (требования). Дизайн §0 имеет приоритет над требованиями.
+**Spec:** `docs/superpowers/specs/2026-12-11-agent-manager-design.md` (дизайн) + внешняя спецификация требований (в репозиторий не входит). Дизайн §0 имеет приоритет над требованиями.
 
 ## Global Constraints
 
@@ -50,7 +50,7 @@
 **Interfaces:**
 - Produces: в `docs/capabilities.md` таблица (агент × возможность × `supported|unsupported|unknown` × версия × доказательство) и раздел «Решения», который Task 10/11/14 читают.
 
-- [ ] **Step 1:** Убедиться, что локальный `omp --version` совпадает с Rainbow (19.5.0); если нет — остановиться и попросить пользователя обновить.
+- [ ] **Step 1:** Убедиться, что версии `omp` локально и на удалённом хосте совпадают; если нет — остановиться и попросить пользователя обновить.
 - [ ] **Step 2:** В `mktemp -d` каталоге запустить `omp --mode rpc` и `omp --mode rpc-ui --no-ui`; зафиксировать: frame `ready` и `negotiate_protocol`; события начала/конца хода (`agent_start`, `agent_end` с `willContinue`, наличие `session_settled`); `get_state` (`isStreaming`, `queuedMessageCount`); `get_subagents`; `set_host_tools` + `host_tool_call`/`host_tool_result`; какие `extension_ui_request.method` приходят, когда агент спрашивает пользователя и когда просит подтверждение действия; что делает OMP при отсутствии ответа на UI-request.
 - [ ] **Step 3:** Claude: `claude -p --input-format stream-json --output-format stream-json --verbose --session-id <uuid> --mcp-config <file> --permission-prompt-tool mcp__agentmgr__permission_prompt` в тестовом каталоге (trust — спросить пользователя). Зафиксировать: `system/init` (session_id), второе сообщение в тот же stdin, `result` (subtype, is_error), формат запроса/ответа permission-prompt-tool, вызов MCP-инструмента `ask_controller`, поведение при закрытии stdin.
 - [ ] **Step 4:** Проверить API расширений OMP на установленной версии: `pi.sendMessage(msg, {deliverAs: "followUp", triggerTurn: true})` при idle запускает ход, при busy не прерывает инструмент; `ctx.sessionManager.getBranch()` видит `custom_message.details.event_id`; события `session_start`/`session_switch`/`session_shutdown`. Образец — `~/agent-deck/assets/omp/agent-deck-inbox.ts`.
@@ -80,7 +80,7 @@
   - `func NewID(prefix string) string` — `prefix + "_" + uuid.NewV7()`; префиксы `ses`, `run`, `q`, `perm`, `evt`, `cmd`.
   - `api.go`: DTO HTTP API manager'а — `StartSessionRequest{CommandID string; AgentType AgentType; Host, Cwd, Prompt string}`, `StartSessionResponse{SessionID, RunID, CommandID string}`, `SendMessageRequest{CommandID, SessionID, Text string; Delivery DeliveryPolicy}`, `DeliveryPolicy` = `queue|steer|reject_if_busy`, `AnswerRequest{CommandID, QuestionID, Answer string}`, `ResolvePermissionRequest{CommandID, PermissionID string; Allow bool; Message string}`, `InterruptRequest{CommandID, RunID string}`, `CloseSessionRequest{CommandID, SessionID string}`, `SessionView{SessionID, NativeSessionID string; AgentType AgentType; Host, Cwd string; Generation int64; Health Health; Run RunState; Outcome Outcome; CurrentRunID string; LastContactAt time.Time; OpenQuestions []QuestionPayload; OpenPermissions []PermissionPayload; Actions []string; Closed bool}`, `ResultView{RunID string; State RunState; Outcome Outcome; Result string; Artifacts []string}`.
 
-- [ ] **Step 1:** `go mod init github.com/koreychenko/agentmgr`; `go get -tool honnef.co/go/tools/cmd/staticcheck@latest`; Makefile цели `build` (`CGO_ENABLED=0 go build -o bin/agentmgr ./cmd/agentmgr`), `test` (`go test -race ./...`), `lint` (`gofmt -l . && go vet ./... && go tool staticcheck ./...`), `build-rainbow` (`GOOS=linux GOARCH=amd64 CGO_ENABLED=0 ...`).
+- [ ] **Step 1:** `go mod init github.com/koreychenko/agentmgr`; `go get -tool honnef.co/go/tools/cmd/staticcheck@latest`; Makefile цели `build` (`CGO_ENABLED=0 go build -o bin/agentmgr ./cmd/agentmgr`), `test` (`go test -race ./...`), `lint` (`gofmt -l . && go vet ./... && go tool staticcheck ./...`), `build-remote` (`GOOS=linux GOARCH=amd64 CGO_ENABLED=0 ...`).
 - [ ] **Step 2: тесты** — `TestEventJSONRoundTrip` (все поля, snake_case ключи `event_id`, `schema_version`, `observed_at`); `TestCodeOf` (`CodeOf(fmt.Errorf("x: %w", Errorf(QuestionClosed,"")))==QuestionClosed`, `CodeOf(errors.New("x"))==Internal`); `TestNewIDPrefixAndOrder` (префикс, два ID лексикографически возрастают).
 - [ ] **Step 3:** Run `go test ./internal/protocol/` — FAIL (нет типов).
 - [ ] **Step 4:** Реализовать типы выше.
@@ -96,7 +96,7 @@
 - Test: `internal/config/config_test.go`
 
 **Interfaces:**
-- Produces: `type Config struct { Manager ManagerConfig; Supervisor SupervisorConfig; Hosts map[string]HostConfig; Timeouts Timeouts; Limits Limits }`; `HostConfig{ Kind string /* "local"|"ssh" */; SSHTarget string; RemoteBinary string /* default "~/.local/bin/agentmgr" */; Command []string /* необязательный argv транспорта, переопределяет ssh/unix */ }`; `Timeouts{Startup, ProbeInterval, ProbeDeadline, HostHeartbeat, HostLoss, PhaseNoProgress, ToolDeadline, ReconnectMax, CloseGrace time.Duration}`; `Limits{ResultInline int /*16384*/; Retention time.Duration /*336h*/; MaxLineBytes int /*1<<20*/}`; `ManagerConfig{Socket, DB string}`; `SupervisorConfig{Socket, DB string; OMPBinary, ClaudeBinary string}`; `func Default() Config` (хосты по умолчанию: `local` → `{Kind:"local"}`, `rainbow` → `{Kind:"ssh", SSHTarget:"rainbow"}`); `func Load(path string) (Config, error)` — отсутствующий файл = `Default()`, частичный TOML перекрывает поля; `func (c Config) Validate() error`.
+- Produces: `type Config struct { Manager ManagerConfig; Supervisor SupervisorConfig; Hosts map[string]HostConfig; Timeouts Timeouts; Limits Limits }`; `HostConfig{ Kind string /* "local"|"ssh" */; SSHTarget string; RemoteBinary string /* default "~/.local/bin/agentmgr" */; Command []string /* необязательный argv транспорта, переопределяет ssh/unix */ }`; `Timeouts{Startup, ProbeInterval, ProbeDeadline, HostHeartbeat, HostLoss, PhaseNoProgress, ToolDeadline, ReconnectMax, CloseGrace time.Duration}`; `Limits{ResultInline int /*16384*/; Retention time.Duration /*336h*/; MaxLineBytes int /*1<<20*/}`; `ManagerConfig{Socket, DB string}`; `SupervisorConfig{Socket, DB string; OMPBinary, ClaudeBinary string}`; `func Default() Config` (хосты по умолчанию: `local` → `{Kind:"local"}`, удалённые — из конфига, например `devbox` → `{Kind:"ssh", SSHTarget:"devbox"}`); `func Load(path string) (Config, error)` — отсутствующий файл = `Default()`, частичный TOML перекрывает поля; `func (c Config) Validate() error`.
 
 - [ ] **Step 1: тесты** — `TestDefaultValues` (все числа из Global Constraints), `TestLoadMissingFileIsDefault`, `TestLoadOverridesOnlyGivenFields` (TOML `[timeouts] startup = "2m"` → Startup=2m, прочие по умолчанию), `TestValidateRejectsSSHHostWithoutTarget`, `TestPathsFromXDG` (`t.Setenv("XDG_RUNTIME_DIR", d)` → `Manager.Socket == d+"/agentmgr/manager.sock"`).
 - [ ] **Step 2:** FAIL → **Step 3:** реализовать (duration как строка `time.ParseDuration` через `toml.TextUnmarshaler`-обёртку) → **Step 4:** PASS.
@@ -139,7 +139,7 @@
   - Questions/permissions: `InsertQuestion(QuestionRow)`, `ResolveQuestion(questionID, answer string) (QuestionRow, error)` — `UPDATE ... SET status='answered' WHERE question_id=? AND status='open'`, 0 строк (уже закрыт или не существует) → `question_closed`; `CloseQuestion(questionID, reason string) (changed bool, error)`; аналогично `InsertPermission`, `ResolvePermission(id string, allow bool, msg string) (PermissionRow, error)` → `permission_closed`, `ClosePermission`; `OpenRequests(ctx, sessionID) ([]QuestionRow, []PermissionRow, error)`.
   - `SessionRow`/`RunRow`/`QuestionRow`/`PermissionRow` — плоские структуры, поля по схеме Task 3.
 
-- [ ] **Step 1: тесты** — `TestBeginCommandReplaySameOutcome` (Begin→Finish(response R)→Begin тот же payload возвращает prior с R); `TestBeginCommandConflict` (другой payload → `command_conflict`); `TestResolveQuestionOnce` (второй Resolve → `question_closed`); `TestResolveVsCloseRace` (100 итераций: горутина A Resolve, горутина B Close — ровно один успех, итоговый статус соответствует победителю); `TestCwdBusy` (две незакрытые сессии `rainbow:/x` → `cwd_busy`; после закрытия первой — ок; тот же cwd на другом host — ок).
+- [ ] **Step 1: тесты** — `TestBeginCommandReplaySameOutcome` (Begin→Finish(response R)→Begin тот же payload возвращает prior с R); `TestBeginCommandConflict` (другой payload → `command_conflict`); `TestResolveQuestionOnce` (второй Resolve → `question_closed`); `TestResolveVsCloseRace` (100 итераций: горутина A Resolve, горутина B Close — ровно один успех, итоговый статус соответствует победителю); `TestCwdBusy` (две незакрытые сессии `devbox:/x` → `cwd_busy`; после закрытия первой — ок; тот же cwd на другом host — ок).
 - [ ] **Step 2:** FAIL → **Step 3:** реализовать → **Step 4:** PASS (`-race`).
 - [ ] **Step 5:** Commit `feat(store): idempotent commands, sessions and atomic request resolution`.
 
@@ -370,8 +370,8 @@
 - Test: `internal/cli/install_test.go`
 
 **Interfaces:**
-- Produces подкоманды: `manager`, `supervisor`, `supervisor attach`, `mcp`, `worker-tools`, `install [--host rainbow] [--dry-run]`, `status`, `version`. Разбор — stdlib `flag.FlagSet` на подкоманду; `signal.NotifyContext(SIGINT, SIGTERM)` для graceful shutdown (manager: закрыть listener'ы, дождаться SSE-клиентов ≤5s, закрыть store).
-  - `install` (локально): копирует бинарник в `~/.local/bin/agentmgr`, пишет unit'ы в `~/.config/systemd/user/`, `systemctl --user daemon-reload && enable --now`, добавляет `agentmgr` в `~/.omp/agent/mcp.json` (сохраняя все остальные серверы, включая `agentdeck`; backup `mcp.json.bak`), копирует receiver в `~/.omp/agent/extensions/agentmgr-receiver.ts`. `--host rainbow`: `scp` бинарника + unit supervisor'а, `ssh rainbow systemctl --user enable --now agentmgr-supervisor`. Текущие OMP-сессии не перезапускает; печатает, что receiver подхватится в новых сессиях.
+- Produces подкоманды: `manager`, `supervisor`, `supervisor attach`, `mcp`, `worker-tools`, `install [--host <name>] [--dry-run]`, `status`, `version`. Разбор — stdlib `flag.FlagSet` на подкоманду; `signal.NotifyContext(SIGINT, SIGTERM)` для graceful shutdown (manager: закрыть listener'ы, дождаться SSE-клиентов ≤5s, закрыть store).
+  - `install` (локально): копирует бинарник в `~/.local/bin/agentmgr`, пишет unit'ы в `~/.config/systemd/user/`, `systemctl --user daemon-reload && enable --now`, добавляет `agentmgr` в `~/.omp/agent/mcp.json` (сохраняя все остальные серверы, включая `agentdeck`; backup `mcp.json.bak`), копирует receiver в `~/.omp/agent/extensions/agentmgr-receiver.ts`. `--host <name>`: `scp` бинарника + unit supervisor'а, `ssh <host> systemctl --user enable --now agentmgr-supervisor`. Текущие OMP-сессии не перезапускает; печатает, что receiver подхватится в новых сессиях.
   - `status`: сводка health manager'а, хостов, сессий.
   - Unit'ы: `Restart=on-failure`; у supervisor'а `KillMode=control-group` (документированная граница: рестарт supervisor'а завершает его worker'ов).
 
@@ -387,10 +387,10 @@
 - Create: `e2e/e2e_test.go` (build tag `e2e`), `e2e/scenarios.md`, `docs/e2e-report.md`
 
 **Interfaces:**
-- Consumes: всё выше; реальные `omp`, `claude`; хост `rainbow`.
+- Consumes: всё выше; реальные `omp`, `claude`; удалённый хост.
 
 - [ ] **Step 1:** Автоматические (`go test -tags e2e ./e2e/`), на fakeagent через реальные manager+supervisor процессы во временном XDG-окружении: сценарии спеки 1, 2 (через фейковый receiver-клиент SSE), 3, 4, 7, 8 (unresponsive / stalled / долгий инструмент / ожидание ввода — 4 подтеста), 10, 11, 12, 13, 14, 16, 17, 18, 19 и `close_session` (каталог освобождён, `session.exited`).
 - [ ] **Step 2:** Реальные агенты локально (тестовые каталоги в `mktemp -d`, trust Claude — с разрешения пользователя): OMP и Claude по сценариям 1–5, 7, 19 + `close_session`; главный OMP — отдельная тестовая сессия OMP с установленным receiver'ом (не рабочая сессия пользователя).
-- [ ] **Step 3:** Rainbow: `agentmgr install --host rainbow`; сценарии 1–3 для OMP (личные проекты) и Claude; сценарий 9 — разрыв связи (`ss -K`/остановка ssh-процесса attach) → `agent.unreachable`, восстановление → `agent.recovered`, worker не перезапускался (тот же PID в snapshot).
+- [ ] **Step 3:** Удалённый хост: `agentmgr install --host <name>`; сценарии 1–3 для OMP (личные проекты) и Claude; сценарий 9 — разрыв связи (`ss -K`/остановка ssh-процесса attach) → `agent.unreachable`, восстановление → `agent.recovered`, worker не перезапускался (тот же PID в snapshot).
 - [ ] **Step 4:** `docs/e2e-report.md`: таблица сценарий × агент × хост × результат × доказательство (event_id/логи), ограничения (Claude: probe unsupported; рестарт supervisor'а убивает worker'ов; сценарии 6 и 15 исключены дизайном §0).
 - [ ] **Step 5:** Commit `test(e2e): acceptance scenarios and report`.

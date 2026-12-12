@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 )
 
@@ -38,9 +39,11 @@ func (d Duration) D() time.Duration { return time.Duration(d) }
 type Host struct {
 	// Kind is "local" (embedded supervisor) or "ssh".
 	Kind string `json:"kind"`
-	// SSHTarget is passed to ssh (alias from ~/.ssh/config).
+	// SSHTarget is passed to ssh: user@host or an alias from ~/.ssh/config.
+	// Defaults to the host's name.
 	SSHTarget string `json:"ssh_target,omitempty"`
-	// RemoteBinary is the agentmgr path on the remote host.
+	// RemoteBinary is the agentmgr path on the remote host, relative to the
+	// remote home directory unless absolute. Defaults to DefaultRemoteBinary.
 	RemoteBinary string `json:"remote_binary,omitempty"`
 	// Command overrides the transport argv entirely (used for testing).
 	Command []string `json:"command,omitempty"`
@@ -94,8 +97,7 @@ func Default() Config {
 		CodexBinary:      "codex",
 		ResultInline:     16 << 10,
 		Hosts: map[string]Host{
-			"local":   {Kind: "local"},
-			"rainbow": {Kind: "ssh", SSHTarget: "rainbow", RemoteBinary: ".local/bin/agentmgr"},
+			"local": {Kind: "local"},
 		},
 		Timeouts: Timeouts{
 			Startup:         Duration(60 * time.Second),
@@ -134,14 +136,44 @@ func Load(path string) (Config, error) {
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		return cfg, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	cfg.normalize()
 	return cfg, cfg.Validate()
 }
+
+// DefaultRemoteBinary is where agentmgr is installed on remote hosts.
+const DefaultRemoteBinary = ".local/bin/agentmgr"
+
+func (c *Config) normalize() {
+	for name, h := range c.Hosts {
+		if h.Kind == "ssh" {
+			if h.SSHTarget == "" {
+				h.SSHTarget = name
+			}
+			if h.RemoteBinary == "" {
+				h.RemoteBinary = DefaultRemoteBinary
+			}
+		}
+		c.Hosts[name] = h
+	}
+}
+
+var hostName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+
+// ValidHostName reports whether name can name a host: lowercase letters,
+// digits, dots, dashes and underscores.
+func ValidHostName(name string) bool { return hostName.MatchString(name) }
 
 // Validate checks host definitions.
 func (c Config) Validate() error {
 	for name, h := range c.Hosts {
+		if !ValidHostName(name) {
+			return fmt.Errorf("host %q: names use lowercase letters, digits, '.', '-' and '_'", name)
+		}
 		switch h.Kind {
 		case "local":
+			if name != "local" {
+				return fmt.Errorf("host %q: only the host named local can be of kind local", name)
+			}
 		case "ssh":
 			if h.SSHTarget == "" && len(h.Command) == 0 {
 				return fmt.Errorf("host %q: ssh_target is required", name)
@@ -151,4 +183,54 @@ func (c Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+// SetHost adds or replaces host name in the config file at path (creating
+// it), keeping every other setting in the file as written. h == nil removes
+// the host.
+func SetHost(path, name string, h *Host) error {
+	if !ValidHostName(name) || name == "local" {
+		return fmt.Errorf("invalid host name %q", name)
+	}
+	doc := map[string]json.RawMessage{}
+	b, err := os.ReadFile(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return fmt.Errorf("read config: %w", err)
+	default:
+		if err := json.Unmarshal(b, &doc); err != nil {
+			return fmt.Errorf("parse config %s: %w", path, err)
+		}
+	}
+	hosts := map[string]json.RawMessage{}
+	if raw, ok := doc["hosts"]; ok {
+		if err := json.Unmarshal(raw, &hosts); err != nil {
+			return fmt.Errorf("parse config %s: hosts: %w", path, err)
+		}
+	}
+	if h == nil {
+		delete(hosts, name)
+	} else {
+		raw, err := json.Marshal(h)
+		if err != nil {
+			return err
+		}
+		hosts[name] = raw
+	}
+	if doc["hosts"], err = json.Marshal(hosts); err != nil {
+		return err
+	}
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(out, '\n'), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }

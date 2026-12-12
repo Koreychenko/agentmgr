@@ -1,15 +1,16 @@
 BIN      := bin/agentmgr
-REMOTE   ?= rainbow
+GOARCH   ?= amd64
 VERSION  ?= $(shell git describe --always --dirty 2>/dev/null || echo dev)
 LDFLAGS  := -s -w -X main.version=$(VERSION)
 
-.PHONY: build build-linux test lint install-local install-omp-global install-remote
+.PHONY: build build-remote test lint install-local install-omp-global install-remote
 
 build:
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/agentmgr
 
-build-linux:
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o $(BIN)-linux-amd64 ./cmd/agentmgr
+# A binary for a remote Linux host: make build-remote GOARCH=amd64|arm64
+build-remote:
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go build -ldflags "$(LDFLAGS)" -o $(BIN)-linux-$(GOARCH) ./cmd/agentmgr
 
 test:
 	go test -race ./...
@@ -36,9 +37,12 @@ install-omp-global: install-local
 	cp -n $(HOME)/.omp/agent/mcp.json $(HOME)/.omp/agent/mcp.json.bak-agentmgr 2>/dev/null || true
 	python3 scripts/merge_mcp.py $(HOME)/.omp/agent/mcp.json $(HOME)/.local/bin/agentmgr
 
-# Remote host: standalone supervisor as a user service.
-install-remote: build-linux
-	scp -q $(BIN)-linux-amd64 $(REMOTE):.local/bin/agentmgr.new
-	ssh $(REMOTE) 'mv ~/.local/bin/agentmgr.new ~/.local/bin/agentmgr && mkdir -p ~/.config/systemd/user'
-	scp -q deploy/systemd/agentmgr-supervisor.service $(REMOTE):.config/systemd/user/
-	ssh $(REMOTE) 'systemctl --user daemon-reload && systemctl --user enable agentmgr-supervisor && systemctl --user restart agentmgr-supervisor'
+# Remote worker host: builds agentmgr for the host's architecture, installs the
+# supervisor there and connects the manager (see "agentmgr host add").
+#   make install-remote HOST=<name> [SSH=<user@host or ssh alias>]
+install-remote: build
+	@test -n "$(HOST)" || { echo "usage: make install-remote HOST=<name> [SSH=<ssh target>]"; exit 2; }
+	@arch=$$(ssh -o BatchMode=yes $(or $(SSH),$(HOST)) uname -m) || exit 1; \
+	case $$arch in x86_64|amd64) goarch=amd64;; aarch64|arm64) goarch=arm64;; *) echo "unsupported architecture $$arch"; exit 1;; esac; \
+	$(MAKE) --no-print-directory build-remote GOARCH=$$goarch && \
+	$(BIN) host add $(HOST) -ssh $(or $(SSH),$(HOST)) -binary $(BIN)-linux-$$goarch $(if $(FORCE),-force)

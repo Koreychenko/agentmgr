@@ -153,6 +153,18 @@ func (h *HostConn) watchLoss(ctx context.Context) {
 	}
 }
 
+// Status reports the host's configuration and link state.
+func (h *HostConn) Status() protocol.HostView {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	v := protocol.HostView{Name: h.name, Kind: h.hc.Kind, SSHTarget: h.hc.SSHTarget, Connected: h.conn != nil && !h.lost}
+	if h.hc.Kind != "local" {
+		t := h.lastSeen.UTC()
+		v.LastContactAt = &t
+	}
+	return v
+}
+
 func (h *HostConn) seen() {
 	h.mu.Lock()
 	h.lastSeen = time.Now()
