@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"github.com/koreychenko/agentmgr/internal/protocol"
 )
@@ -122,4 +124,55 @@ func (c *Client) Events(ctx context.Context, after int64, limit int) (out []prot
 func (c *Client) Snapshot(ctx context.Context) (out protocol.Snapshot, err error) {
 	err = c.do(ctx, http.MethodGet, "/v1/snapshot", nil, &out)
 	return
+}
+
+// Ack acknowledges delivery of every event up to seq to the controller.
+func (c *Client) Ack(ctx context.Context, seq int64) error {
+	return c.do(ctx, http.MethodPost, "/v1/ack", map[string]int64{"sequence": seq}, nil)
+}
+
+// Stream follows the event feed, calling fn for each event in order. With
+// after < 0 the manager starts after the controller's acknowledged cursor.
+// It returns when the stream ends, ctx is done or fn fails.
+func (c *Client) Stream(ctx context.Context, after int64, fn func(protocol.Event) error) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://agentmgr/v1/stream", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	if after >= 0 {
+		req.Header.Set("Last-Event-ID", strconv.FormatInt(after, 10))
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return protocol.Errorf(ErrManagerUnavailable, "agentmgr manager is not reachable: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("stream: manager returned %s", resp.Status)
+	}
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 64<<10), 8<<20)
+	var data []string
+	for sc.Scan() {
+		line := sc.Text()
+		switch {
+		case line == "":
+			if len(data) > 0 {
+				var ev protocol.Event
+				if err := json.Unmarshal([]byte(strings.Join(data, "\n")), &ev); err == nil {
+					if err := fn(ev); err != nil {
+						return err
+					}
+				}
+				data = data[:0]
+			}
+		case strings.HasPrefix(line, "data:"):
+			data = append(data, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	return io.ErrUnexpectedEOF
 }

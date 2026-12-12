@@ -41,6 +41,12 @@ commands:
   supervisor attach   bridge stdio to the local supervisor socket (ssh remote command)
   mcp                 MCP server for the controlling OMP session (stdio)
   worker-tools        MCP server injected into Claude workers (stdio)
+  omp [omp args]      start an interactive OMP session as the controlling agent
+  claude [claude args] start an interactive Claude Code session as the controlling agent
+                      (first arg --agentmgr-channel: deliver events as a channel instead of hooks)
+  claude-wait         event waiter run by the hooks of "agentmgr claude" (internal)
+  tools               print the controller tool definitions (JSON)
+  call <tool>         run a controller tool with JSON arguments from stdin
   status              print sessions known to the manager
   version             print the version
 `
@@ -85,18 +91,61 @@ func run(ctx context.Context, cmd string, args []string) error {
 		}
 		return runSupervisor(ctx, cfg, logger())
 	case "mcp":
+		asChannel := fs.Bool("channel", false, "also push manager events into the session as a Claude Code channel")
 		_ = fs.Parse(args)
 		cfg, err := config.Load(*cfgPath)
 		if err != nil {
 			return err
 		}
 		mcpserver.Version = version
-		return mcpserver.New(manager.NewClient(cfg.ManagerSocket)).Run(ctx, &mcp.StdioTransport{})
+		client := manager.NewClient(cfg.ManagerSocket)
+		if *asChannel {
+			return mcpserver.RunChannel(ctx, client, logger(), cfg.Timeouts.HostLoss.D())
+		}
+		return mcpserver.New(client).Run(ctx, &mcp.StdioTransport{})
 	case "worker-tools":
 		session := fs.String("session", "", "worker session id")
 		socket := fs.String("socket", "", "supervisor socket")
 		_ = fs.Parse(args)
 		return workertools.Run(ctx, *session, *socket)
+	case "omp":
+		// All arguments go to omp; agentmgr's own config comes from the default path.
+		cfg, err := config.Load(config.DefaultPath())
+		if err != nil {
+			return err
+		}
+		return launchOMP(ctx, cfg, args)
+	case "claude":
+		cfg, err := config.Load(config.DefaultPath())
+		if err != nil {
+			return err
+		}
+		return launchClaude(ctx, cfg, args)
+	case "claude-wait":
+		cfg, err := config.Load(config.DefaultPath())
+		if err != nil {
+			return err
+		}
+		os.Exit(claudeWait(ctx, cfg, os.Stdin))
+	case "tools":
+		_ = fs.Parse(args)
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
+			return err
+		}
+		mcpserver.Version = version
+		return printTools(ctx, cfg, os.Stdout)
+	case "call":
+		_ = fs.Parse(args)
+		if fs.NArg() != 1 {
+			return errors.New("usage: agentmgr call <tool> < args.json")
+		}
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
+			return err
+		}
+		mcpserver.Version = version
+		return callTool(ctx, cfg, fs.Arg(0), os.Stdin, os.Stdout)
 	case "status":
 		_ = fs.Parse(args)
 		cfg, err := config.Load(*cfgPath)

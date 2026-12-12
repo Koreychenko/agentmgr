@@ -22,16 +22,39 @@ polling'а и без tmux/scraping терминала.
 ## Установка
 
 ```bash
-make install-local     # менеджер как systemd --user сервис, MCP `agentmgr` в ~/.omp/agent/mcp.json
-                       # (остальные серверы сохраняются, бэкап mcp.json.bak-agentmgr),
-                       # receiver в ~/.omp/agent/extensions/
+make install-local     # бинарник в ~/.local/bin, менеджер как systemd --user сервис
 make install-remote    # supervisor на Rainbow (REMOTE=rainbow по умолчанию)
 ```
 
-Receiver подхватывается **новыми** сессиями OMP; уже открытые сессии не перезапускаются.
 Конфиг (необязательно): `~/.config/agentmgr/config.json`, например
 `{"hosts":{"rainbow":{"kind":"ssh","ssh_target":"rainbow"}},"timeouts":{"host_loss":"45s"}}`.
 Хосты по умолчанию: `local` и `rainbow`.
+
+## Управляющая сессия
+
+Управляющий агент запускается через agentmgr — в своём обычном интерфейсе, все аргументы передаются агенту:
+
+```bash
+agentmgr omp [аргументы omp]
+agentmgr claude [аргументы claude]
+```
+
+- **`agentmgr omp`** — `omp -e <receiver>`: расширение (встроено в бинарник, пишется в
+  `~/.cache/agentmgr/`) регистрирует инструменты agentmgr (через `agentmgr tools` / `agentmgr call`)
+  и доставляет события в сессию (`sendMessage` + `triggerTurn`). Ничего в `~/.omp` не ставится.
+  Если раньше делали `make install-omp-global`, уберите `~/.omp/agent/extensions/agentmgr-receiver.ts`
+  и запись `agentmgr` из `~/.omp/agent/mcp.json`, иначе инструменты будут дублироваться.
+- **`agentmgr claude`** — `claude --mcp-config … --settings …`: инструменты из `agentmgr mcp`, события — через
+  хуки `SessionStart`/`Stop` с `asyncRewake`: фоновый `agentmgr claude-wait` ждёт значимые события, печатает
+  их и завершается с кодом 2, что будит сессию (и простаивающую); после каждого хода waiter взводится заново,
+  на сессию он один. В интерфейсе это «Stop hook feedback». Ваши настройки Claude не меняются.
+  `agentmgr claude --agentmgr-channel …` вместо хуков использует Claude Code channels (research preview;
+  в организациях Team/Enterprise их должен включить владелец — `channelsEnabled`).
+- **Codex** как управляющий пока не поддержан. Проверено, что это возможно: интерфейс Codex работает поверх
+  app-server (`codex --remote unix://…`), второй клиент по WebSocket может запустить ход (`turn/start`) в его
+  треде — сообщение и ответ видны в интерфейсе, а запросы разрешений из такого хода приходят человеку в интерфейс.
+
+Управляющая сессия одна: события подтверждаются (ack) общим курсором менеджера.
 
 ## MCP-инструменты
 

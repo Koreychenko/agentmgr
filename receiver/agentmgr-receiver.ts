@@ -5,6 +5,9 @@
 //
 // Delivery is at-least-once: events are acknowledged only after they appear in
 // the session branch, and a replayed event already in the branch is just acked.
+//
+// Started by `agentmgr omp` (AGENTMGR_TOOLS=1, AGENTMGR_BIN set) it also
+// registers the controller tools itself, so no MCP server entry is needed.
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 const MESSAGE_TYPE = "agentmgr-event";
@@ -127,9 +130,50 @@ type Fetch = (url: string, init: RequestInit & { unix?: string }) => Promise<Res
 
 export type ReceiverDeps = { fetch?: Fetch; socket?: string; now?: () => number; sleep?: (ms: number) => Promise<void> };
 
+type ToolSpec = { name: string; description: string; inputSchema: Record<string, unknown> };
+type ToolResult = { content?: Array<{ type: string; text?: string }>; isError?: boolean; structuredContent?: unknown };
+
+/** Registers the controller tools, backed by `agentmgr call <tool>`. */
+export function registerTools(pi: ExtensionAPI, bin: string) {
+  const listed = Bun.spawnSync([bin, "tools"], { stdout: "pipe", stderr: "pipe" });
+  if (listed.exitCode !== 0) {
+    console.error(`agentmgr: cannot list tools: ${listed.stderr.toString().trim()}`);
+    return;
+  }
+  const { instructions, tools } = JSON.parse(listed.stdout.toString()) as { instructions: string; tools: ToolSpec[] };
+  for (const t of tools) {
+    pi.registerTool({
+      name: t.name,
+      label: `agentmgr ${t.name}`,
+      description: t.description,
+      parameters: t.inputSchema,
+      loadMode: "essential", // directly callable, not hidden behind tool discovery
+      async execute(_id: string, params: unknown, signal?: AbortSignal) {
+        const proc = Bun.spawn([bin, "call", t.name], { stdin: "pipe", stdout: "pipe", stderr: "pipe", signal });
+        proc.stdin.write(JSON.stringify(params ?? {}));
+        proc.stdin.end();
+        const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+        if (code !== 0) return { content: [{ type: "text", text: `agentmgr ${t.name} failed: ${err.trim() || `exit ${code}`}` }], isError: true };
+        const res = JSON.parse(out) as ToolResult;
+        return { content: res.content ?? [], details: res.structuredContent, isError: res.isError };
+      },
+    } as never);
+  }
+  pi.on("before_agent_start", ((e: { systemPrompt?: string | string[] }) => {
+    const base = Array.isArray(e.systemPrompt) ? e.systemPrompt : e.systemPrompt ? [e.systemPrompt] : [];
+    return { systemPrompt: [...base, instructions] };
+  }) as never);
+}
+
 export default function agentmgrReceiver(pi: ExtensionAPI, deps: ReceiverDeps = {}) {
   // Inactive inside agentmgr workers and in one-shot print runs.
   if (process.env.AGENTMGR_WORKER || process.argv.some((a) => a === "-p" || a === "--print")) return;
+  // Load once per process: `agentmgr omp` loads it with -e, and an installed
+  // copy in ~/.omp/agent/extensions may be discovered as well.
+  const g = globalThis as { __agentmgrReceiver?: boolean };
+  if (g.__agentmgrReceiver && !deps.fetch) return;
+  g.__agentmgrReceiver = true;
+  if (process.env.AGENTMGR_TOOLS && process.env.AGENTMGR_BIN) registerTools(pi, process.env.AGENTMGR_BIN);
   const doFetch: Fetch = deps.fetch ?? ((url, init) => fetch(url, init as RequestInit));
   const socket = deps.socket ?? socketPath();
   const now = deps.now ?? Date.now;
