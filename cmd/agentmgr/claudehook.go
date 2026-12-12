@@ -69,6 +69,10 @@ func claudeWait(ctx context.Context, cfg config.Config, stdin io.Reader) int {
 		}
 	}()
 
+	// Claude Code does not stop background hooks when it exits; a waiter whose
+	// session is gone would keep taking events, so it watches its ancestors.
+	go watchAncestors(ctx, cancel, &committing)
+
 	client := manager.NewClient(cfg.ManagerSocket)
 	var msgs []string
 	var last int64
@@ -127,6 +131,47 @@ func drain(client *manager.Client, msgs *[]string, last *int64) {
 		*last = ev.Sequence
 		return nil
 	})
+}
+
+// watchAncestors cancels the wait (events stay unacknowledged) once the
+// process that started the hook is gone: the parent (a shell) and its parent
+// (Claude Code) are recorded, and a changed parent pid means one of them exited.
+func watchAncestors(ctx context.Context, cancel context.CancelFunc, committing *atomic.Bool) {
+	parent := os.Getppid()
+	grand := parentOf(parent)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+		if os.Getppid() != parent || (grand > 1 && parentOf(parent) != grand) || (grand > 1 && syscall.Kill(grand, 0) != nil) {
+			if !committing.Load() {
+				cancel()
+			}
+			return
+		}
+	}
+}
+
+// parentOf reads the parent pid of pid from /proc (0 if unknown).
+func parentOf(pid int) int {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0
+	}
+	// Fields after the command name, which is in parentheses and may hold spaces.
+	s := string(b)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 {
+		return 0
+	}
+	f := strings.Fields(s[i+1:])
+	if len(f) < 2 {
+		return 0
+	}
+	ppid, _ := strconv.Atoi(f[1])
+	return ppid
 }
 
 // replacePrevious stops the session's earlier waiter, if it is still running.
