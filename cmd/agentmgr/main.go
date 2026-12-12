@@ -43,7 +43,6 @@ commands:
   worker-tools        MCP server injected into Claude workers (stdio)
   omp [omp args]      start an interactive OMP session as the controlling agent
   claude [claude args] start an interactive Claude Code session as the controlling agent
-                      (first arg --agentmgr-channel: deliver events as a channel instead of hooks)
   claude-wait         event waiter run by the hooks of "agentmgr claude" (internal)
   tools               print the controller tool definitions (JSON)
   call <tool>         run a controller tool with JSON arguments from stdin
@@ -91,18 +90,13 @@ func run(ctx context.Context, cmd string, args []string) error {
 		}
 		return runSupervisor(ctx, cfg, logger())
 	case "mcp":
-		asChannel := fs.Bool("channel", false, "also push manager events into the session as a Claude Code channel")
 		_ = fs.Parse(args)
 		cfg, err := config.Load(*cfgPath)
 		if err != nil {
 			return err
 		}
 		mcpserver.Version = version
-		client := manager.NewClient(cfg.ManagerSocket)
-		if *asChannel {
-			return mcpserver.RunChannel(ctx, client, logger(), cfg.Timeouts.HostLoss.D())
-		}
-		return mcpserver.New(client).Run(ctx, &mcp.StdioTransport{})
+		return mcpserver.New(manager.NewClient(cfg.ManagerSocket)).Run(ctx, &mcp.StdioTransport{})
 	case "worker-tools":
 		session := fs.String("session", "", "worker session id")
 		socket := fs.String("socket", "", "supervisor socket")

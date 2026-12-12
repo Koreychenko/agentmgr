@@ -1,4 +1,4 @@
-package channel
+package eventmsg
 
 import (
 	"encoding/json"

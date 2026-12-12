@@ -125,13 +125,7 @@ func callTool(ctx context.Context, cfg config.Config, name string, r io.Reader, 
 // Tools come from agentmgr's MCP server (--mcp-config). Events are delivered by
 // asyncRewake hooks (--settings): a waiter armed at session start and after
 // every turn exits with code 2 when events arrive, which wakes the session.
-// With useChannel the MCP server instead pushes events as a Claude Code channel
-// (research preview; organizations may block it by policy).
 func launchClaude(ctx context.Context, cfg config.Config, args []string) error {
-	useChannel := len(args) > 0 && args[0] == "--agentmgr-channel"
-	if useChannel {
-		args = args[1:]
-	}
 	self, err := os.Executable()
 	if err != nil {
 		return err
@@ -140,12 +134,8 @@ func launchClaude(ctx context.Context, cfg config.Config, args []string) error {
 	if err != nil {
 		return err
 	}
-	mcpArgs := []string{"mcp"}
-	if useChannel {
-		mcpArgs = append(mcpArgs, "--channel")
-	}
 	mcpCfg, err := json.Marshal(map[string]any{"mcpServers": map[string]any{
-		"agentmgr": map[string]any{"command": self, "args": mcpArgs},
+		"agentmgr": map[string]any{"command": self, "args": []string{"mcp"}},
 	}})
 	if err != nil {
 		return err
@@ -154,20 +144,14 @@ func launchClaude(ctx context.Context, cfg config.Config, args []string) error {
 	if err := writeIfChanged(mcpPath, mcpCfg, 0o600); err != nil {
 		return err
 	}
-	claudeArgs := []string{"--mcp-config", mcpPath}
-	if useChannel {
-		claudeArgs = append(claudeArgs, "--dangerously-load-development-channels", "server:agentmgr")
-	} else {
-		settings, err := claudeSettings(self)
-		if err != nil {
-			return err
-		}
-		settingsPath := filepath.Join(dir, "claude-settings.json")
-		if err := writeIfChanged(settingsPath, settings, 0o600); err != nil {
-			return err
-		}
-		claudeArgs = append(claudeArgs, "--settings", settingsPath)
+	settings, err := claudeSettings(self)
+	if err != nil {
+		return err
+	}
+	settingsPath := filepath.Join(dir, "claude-settings.json")
+	if err := writeIfChanged(settingsPath, settings, 0o600); err != nil {
+		return err
 	}
 	warnIfManagerDown(ctx, cfg)
-	return execAgent(cfg.ClaudeBinary, append(claudeArgs, args...), os.Environ())
+	return execAgent(cfg.ClaudeBinary, append([]string{"--mcp-config", mcpPath, "--settings", settingsPath}, args...), os.Environ())
 }

@@ -16,8 +16,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/koreychenko/agentmgr/internal/channel"
 	"github.com/koreychenko/agentmgr/internal/config"
+	"github.com/koreychenko/agentmgr/internal/eventmsg"
 	"github.com/koreychenko/agentmgr/internal/manager"
 	"github.com/koreychenko/agentmgr/internal/protocol"
 )
@@ -77,8 +77,8 @@ func claudeWait(ctx context.Context, cfg config.Config, stdin io.Reader) int {
 	for ctx.Err() == nil {
 		err := client.Stream(ctx, -1, func(ev protocol.Event) error {
 			downSince = time.Time{}
-			if channel.Significant[ev.Type] {
-				msgs = append(msgs, channel.Describe(ev))
+			if eventmsg.Significant[ev.Type] {
+				msgs = append(msgs, eventmsg.Describe(ev))
 			}
 			last = ev.Sequence
 			if len(msgs) == 0 {
@@ -121,8 +121,8 @@ func drain(client *manager.Client, msgs *[]string, last *int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	_ = client.Stream(ctx, *last, func(ev protocol.Event) error {
-		if channel.Significant[ev.Type] {
-			*msgs = append(*msgs, channel.Describe(ev))
+		if eventmsg.Significant[ev.Type] {
+			*msgs = append(*msgs, eventmsg.Describe(ev))
 		}
 		*last = ev.Sequence
 		return nil
