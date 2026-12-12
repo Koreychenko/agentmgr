@@ -113,18 +113,20 @@ func TestStartSessionValidation(t *testing.T) {
 	}
 }
 
-func TestCwdBusyUntilClosed(t *testing.T) {
-	svc, _ := newTestService(t)
+func TestSeveralSessionsShareCwd(t *testing.T) {
+	svc, fh := newTestService(t)
 	a := start(t, svc, "c1", "/w")
-	_, err := svc.StartSession(context.Background(), protocol.StartSessionRequest{CommandID: "c2", AgentType: protocol.AgentClaude, Host: "local", Cwd: "/w", Prompt: "p"})
-	if protocol.CodeOf(err) != protocol.ErrCwdBusy {
-		t.Fatalf("want cwd_busy, got %v", err)
+	b := start(t, svc, "c2", "/w")
+	if a.SessionID == b.SessionID {
+		t.Fatal("two starts in one cwd must create two sessions")
 	}
-	if _, err := svc.CloseSession(context.Background(), protocol.CloseSessionRequest{CommandID: "x1", SessionID: a.SessionID}); err != nil {
-		t.Fatal(err)
+	if n := fh.count(link.OpStart); n != 2 {
+		t.Fatalf("want 2 host starts, got %d", n)
 	}
-	hostEvent(t, svc, a.SessionID, "", protocol.EvSessionExited, nil)
-	start(t, svc, "c3", "/w")
+	list, _ := svc.ListSessions(context.Background(), false)
+	if len(list) != 2 {
+		t.Fatalf("want 2 open sessions, got %d", len(list))
+	}
 }
 
 func TestQuestionAnsweredOnce(t *testing.T) {

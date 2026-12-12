@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -60,7 +59,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 	closing           INTEGER NOT NULL DEFAULT 0,
 	closed_at         TEXT
 );
-CREATE UNIQUE INDEX IF NOT EXISTS sessions_open_cwd ON sessions(host, cwd) WHERE closed_at IS NULL;
+DROP INDEX IF EXISTS sessions_open_cwd; -- several sessions may share a cwd (e.g. separate worktrees)
 CREATE TABLE IF NOT EXISTS runs (
 	run_id     TEXT PRIMARY KEY,
 	session_id TEXT NOT NULL,
@@ -301,18 +300,11 @@ type Session struct {
 	Closed          bool
 }
 
-// InsertSession creates a session; a second open session in the same host+cwd is cwd_busy.
+// InsertSession creates a session. Any number of open sessions may share a host+cwd.
 func (t *Tx) InsertSession(s Session) error {
 	_, err := t.tx.Exec(`INSERT INTO sessions (session_id, agent_type, host, cwd, health, run_state, outcome, current_run_id, last_contact_at)
 		VALUES (?,?,?,?,?,?,?,?,?)`, s.SessionID, string(s.AgentType), s.Host, s.Cwd, string(s.Health), string(s.Run), string(s.Outcome), s.CurrentRunID, ts(s.LastContactAt))
-	if err != nil && isUnique(err) {
-		return protocol.Errorf(protocol.ErrCwdBusy, "an open session already works in %s:%s; close it first", s.Host, s.Cwd)
-	}
 	return err
-}
-
-func isUnique(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
 }
 
 const sessionCols = `session_id, agent_type, host, cwd, native_session_id, generation, health, run_state, outcome, current_run_id, capabilities, last_contact_at, closing, closed_at`

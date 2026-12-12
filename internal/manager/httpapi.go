@@ -85,7 +85,7 @@ func status(code protocol.ErrorCode) int {
 		return http.StatusBadRequest
 	case protocol.ErrSessionNotFound, protocol.ErrRunNotFound:
 		return http.StatusNotFound
-	case protocol.ErrQuestionClosed, protocol.ErrPermissionClosed, protocol.ErrCommandConflict, protocol.ErrCwdBusy,
+	case protocol.ErrQuestionClosed, protocol.ErrPermissionClosed, protocol.ErrCommandConflict,
 		protocol.ErrSessionClosed, protocol.ErrBusy:
 		return http.StatusConflict
 	case protocol.ErrCapabilityUnsupported:

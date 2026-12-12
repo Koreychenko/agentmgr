@@ -185,7 +185,6 @@ const (
 	ErrPermissionClosed      ErrorCode = "permission_closed"
 	ErrCommandConflict       ErrorCode = "command_conflict"
 	ErrCapabilityUnsupported ErrorCode = "capability_unsupported"
-	ErrCwdBusy               ErrorCode = "cwd_busy"
 	ErrBusy                  ErrorCode = "busy"
 	ErrInternal              ErrorCode = "internal"
 )

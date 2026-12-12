@@ -76,7 +76,7 @@
 - Watchdog в отдельной горутине, независимой от чтения stdout адаптера: startup deadline, проверка отклика (для OMP — `get_state` RPC, для Claude — см. §6.2), deadline фазы. Ожидание ввода/разрешения исключено из таймера прогресса; долгий инструмент (есть открытый tool call) — не «stalled» до отдельного deadline инструмента.
 - Heartbeat к менеджеру. Менеджер, не получив heartbeat в срок, публикует `agent.unreachable` для всех сессий хоста (состояние процессов — unknown), после переподключения — сверка snapshot'а и `agent.recovered`.
 - Рестарт менеджера не трогает workers: они принадлежат supervisor'у. Рестарт supervisor'а убивает его workers (дети) — это документированная граница гарантии; менеджер видит потерю и публикует `agent.crashed`/`agent.unreachable` честно. Auto-restart workers — нет.
-- Конфликт checkout: `start_session` в `cwd` на том же хосте, где есть незакрытая сессия, отклоняется ошибкой `cwd_busy` (повтор с тем же `command_id` — не конфликт, а прежний исход).
+- Несколько сессий могут работать в одном `cwd` одновременно (например, каждая в своём git worktree по указанию управляющего); менеджер это не ограничивает. *(Изменено 2026-12-12 по решению пользователя: правило `cwd_busy` убрано.)*
 - `close_session`: штатное завершение worker'а (OMP — `abort` + закрытие stdin, Claude — закрытие stdin), затем SIGTERM → SIGKILL по таймауту; итог — `session.exited` с причиной `closed_by_controller`. Активный run при закрытии получает `run.cancelled`.
 
 ### 5.4 Receiver — OMP-расширение (TypeScript)
@@ -109,7 +109,7 @@
 
 ## 7. Контракты
 
-- **MCP**: методы и семантика — спека §6 плюс `close_session`. Ошибки — типизированные коды: `question_closed`, `stale_generation` (поколение процесса worker'а), `command_conflict`, `capability_unsupported`, `cwd_busy`, `session_closed`, `host_unreachable`.
+- **MCP**: методы и семантика — спека §6 плюс `close_session`. Ошибки — типизированные коды: `question_closed`, `stale_generation` (поколение процесса worker'а), `command_conflict`, `capability_unsupported`, `session_closed`, `host_unreachable`.
 - **A2S envelope**: поля спеки §7 без `controller_id`.
 - **A2S**: `schema_version = 1`. Большие результаты (> 16 КиБ, порог настраиваемый) — в событии усечённый текст + `result_ref`, полный — через `get_result`.
 - **Retention**: события хранятся 14 дней или пока не подтверждены — что дольше; неподтверждённые вопросы/результаты не удаляются. Курсор старше retention → событие `stream.gap` + snapshot.
