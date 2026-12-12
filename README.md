@@ -92,8 +92,6 @@ agentmgr codex [аргументы codex]
 - **`agentmgr omp`** — `omp -e <receiver>`: расширение (встроено в бинарник, пишется в
   `~/.cache/agentmgr/`) регистрирует инструменты agentmgr (через `agentmgr tools` / `agentmgr call`)
   и доставляет события в сессию (`sendMessage` + `triggerTurn`). Ничего в `~/.omp` не ставится.
-  Если раньше делали `make install-omp-global`, уберите `~/.omp/agent/extensions/agentmgr-receiver.ts`
-  и запись `agentmgr` из `~/.omp/agent/mcp.json`, иначе инструменты будут дублироваться.
 - **`agentmgr claude`** — `claude --mcp-config … --settings …`: инструменты из `agentmgr mcp`, события — через
   хуки `SessionStart`/`Stop` с `asyncRewake`: фоновый `agentmgr claude-wait` ждёт значимые события, печатает
   их и завершается с кодом 2, что будит сессию (и простаивающую); после каждого хода waiter взводится заново,
