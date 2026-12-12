@@ -60,12 +60,17 @@ func newServer(c *manager.Client, opts *mcp.ServerOptions) *mcp.Server {
 			out, err := c.StartSession(ctx, in)
 			return nil, out, err
 		})
-	mcp.AddTool(s, mcpschema.Tool[listArgs, listOut]("list_sessions", "List worker sessions with their short state."),
+	mcp.AddTool(s, mcpschema.Tool[listArgs, listOut]("list_sessions", "List worker sessions with their state and token usage (usage: main model, tokens in total and by model, subagents with their type, model, status and tokens)."),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in listArgs) (*mcp.CallToolResult, listOut, error) {
 			out, err := c.ListSessions(ctx, in.IncludeClosed)
 			return nil, listOut{Sessions: out}, err
 		})
-	mcp.AddTool(s, mcpschema.Tool[sessionArg, protocol.SessionView]("get_session", "Get a session's health, run state, outcome, last contact, open questions/permissions and available actions."),
+	mcp.AddTool(s, mcpschema.Tool[protocol.QuotaRequest, protocol.QuotaView]("get_quota", "Remaining subscription quota per host: for each account OMP is logged in with and for the Codex CLI login, the plan and each rate-limit window with used percent and reset time. Takes a few seconds; call it when quota matters, not routinely."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, in protocol.QuotaRequest) (*mcp.CallToolResult, protocol.QuotaView, error) {
+			out, err := c.Quota(ctx, in.Host)
+			return nil, out, err
+		})
+	mcp.AddTool(s, mcpschema.Tool[sessionArg, protocol.SessionView]("get_session", "Get a session's health, run state, outcome, last contact, open questions/permissions, available actions and token usage (models, subagents)."),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in sessionArg) (*mcp.CallToolResult, protocol.SessionView, error) {
 			out, err := c.GetSession(ctx, in.SessionID)
 			return nil, out, err

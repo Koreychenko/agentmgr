@@ -84,6 +84,9 @@ const (
 	EvTaskCompleted      EventType = "task.completed"
 	EvStreamGap          EventType = "stream.gap"
 	EvManagerRecovered   EventType = "manager.recovered"
+	// EvUsageUpdated carries a Usage snapshot from a supervisor to the manager.
+	// The manager stores it on the session and does not journal it.
+	EvUsageUpdated EventType = "usage.updated"
 )
 
 // Event is the A2S envelope persisted by the manager and streamed to the receiver.
@@ -143,6 +146,48 @@ type ReadyPayload struct {
 	NativeSessionID string                `json:"native_session_id,omitempty"`
 	PID             int                   `json:"pid,omitempty"`
 	Capabilities    map[string]Capability `json:"capabilities,omitempty"`
+}
+
+// Tokens counts model tokens. Input excludes cached input; Total is the
+// agent's own total and includes cached input.
+type Tokens struct {
+	Input      int64 `json:"input,omitempty"`
+	Output     int64 `json:"output,omitempty"`
+	CacheRead  int64 `json:"cache_read,omitempty"`
+	CacheWrite int64 `json:"cache_write,omitempty"`
+	Reasoning  int64 `json:"reasoning,omitempty"`
+	Total      int64 `json:"total"`
+}
+
+// Add returns the sum of two counts.
+func (t Tokens) Add(o Tokens) Tokens {
+	return Tokens{Input: t.Input + o.Input, Output: t.Output + o.Output, CacheRead: t.CacheRead + o.CacheRead,
+		CacheWrite: t.CacheWrite + o.CacheWrite, Reasoning: t.Reasoning + o.Reasoning, Total: t.Total + o.Total}
+}
+
+// ModelUsage is the token use of one model.
+type ModelUsage struct {
+	Model string `json:"model"`
+	Tokens
+}
+
+// SubagentUsage describes one subagent started by a worker.
+type SubagentUsage struct {
+	ID     string `json:"id"`
+	Type   string `json:"type,omitempty"`
+	Model  string `json:"model,omitempty"`
+	Status string `json:"status,omitempty"`
+	Tokens int64  `json:"tokens"`
+}
+
+// Usage is a worker session's token use since it started. Models include the
+// tokens of subagents (for OMP subagents only their totals are known).
+type Usage struct {
+	Model     string          `json:"model,omitempty" jsonschema:"the worker's current main model"`
+	Total     Tokens          `json:"total"`
+	Models    []ModelUsage    `json:"models,omitempty"`
+	Subagents []SubagentUsage `json:"subagents,omitempty"`
+	UpdatedAt time.Time       `json:"updated_at"`
 }
 
 type TaskCompletedPayload struct {
@@ -283,6 +328,36 @@ type SessionView struct {
 	OpenPermissions []PermissionPayload `json:"open_permissions,omitempty"`
 	Actions         []string            `json:"actions,omitempty"`
 	Closed          bool                `json:"closed"`
+	Usage           *Usage              `json:"usage,omitempty"`
+}
+
+// QuotaLimit is one rate-limit window of a subscription.
+type QuotaLimit struct {
+	Window      string     `json:"window" jsonschema:"window length, e.g. 5h or 7d"`
+	Label       string     `json:"label,omitempty" jsonschema:"what the limit covers, e.g. Claude 7 Day (Fable)"`
+	UsedPercent float64    `json:"used_percent"`
+	ResetsAt    *time.Time `json:"resets_at,omitempty"`
+	Status      string     `json:"status,omitempty"`
+}
+
+// QuotaReport is the remaining subscription quota of one account as one tool
+// on one host sees it. Account identifiers are never included.
+type QuotaReport struct {
+	Host         string       `json:"host"`
+	Source       string       `json:"source" jsonschema:"omp (accounts OMP is logged in with) or codex (the Codex CLI login)"`
+	Provider     string       `json:"provider,omitempty"`
+	Plan         string       `json:"plan,omitempty"`
+	LimitReached bool         `json:"limit_reached,omitempty"`
+	Limits       []QuotaLimit `json:"limits,omitempty"`
+	Error        string       `json:"error,omitempty"`
+}
+
+type QuotaRequest struct {
+	Host string `json:"host,omitempty" jsonschema:"only this host; all hosts if empty"`
+}
+
+type QuotaView struct {
+	Reports []QuotaReport `json:"reports"`
 }
 
 type ResultView struct {

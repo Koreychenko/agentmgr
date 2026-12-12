@@ -121,6 +121,11 @@ func (c *Client) Events(ctx context.Context, after int64, limit int) (out []prot
 	return
 }
 
+func (c *Client) Quota(ctx context.Context, host string) (out protocol.QuotaView, err error) {
+	err = c.do(ctx, http.MethodGet, "/v1/quota?host="+url.QueryEscape(host), nil, &out)
+	return
+}
+
 func (c *Client) Snapshot(ctx context.Context) (out protocol.Snapshot, err error) {
 	err = c.do(ctx, http.MethodGet, "/v1/snapshot", nil, &out)
 	return

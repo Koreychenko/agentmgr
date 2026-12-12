@@ -45,6 +45,7 @@ type worker struct {
 	busy     bool
 	lastText string
 	aborting bool
+	usage    adapter.UsageTracker
 }
 
 func start(ctx context.Context, binary string, spec adapter.StartSpec) (*worker, error) {
@@ -98,8 +99,12 @@ func start(ctx context.Context, binary string, spec adapter.StartSpec) (*worker,
 	}
 	var state struct {
 		SessionID string `json:"sessionId"`
+		Model     struct {
+			ID string `json:"id"`
+		} `json:"model"`
 	}
 	_ = json.Unmarshal(st, &state)
+	w.usage.SetModel(state.Model.ID)
 	w.em.Emit(adapter.Event{Kind: adapter.Ready, NativeSessionID: state.SessionID})
 	if err := w.Send(ctx, spec.Prompt, protocol.DeliverQueue); err != nil {
 		w.Kill(syscall.SIGKILL)
@@ -193,20 +198,22 @@ func (w *worker) call(ctx context.Context, cmd map[string]any) (json.RawMessage,
 }
 
 type rpcFrame struct {
-	Type        string          `json:"type"`
-	ID          string          `json:"id"`
-	Command     string          `json:"command"`
-	ToolName    string          `json:"toolName"`
-	Arguments   json.RawMessage `json:"arguments"`
-	TargetID    string          `json:"targetId"`
-	Method      string          `json:"method"`
-	Title       string          `json:"title"`
-	Message     json.RawMessage `json:"message"`
-	Options     json.RawMessage `json:"options"`
-	Status      string          `json:"status"`
-	Settled     bool            `json:"sessionSettled"`
-	Error       string          `json:"error"`
-	Placeholder string          `json:"placeholder"`
+	Type          string          `json:"type"`
+	ID            string          `json:"id"`
+	Command       string          `json:"command"`
+	ToolName      string          `json:"toolName"`
+	Arguments     json.RawMessage `json:"arguments"`
+	TargetID      string          `json:"targetId"`
+	Method        string          `json:"method"`
+	Title         string          `json:"title"`
+	Message       json.RawMessage `json:"message"`
+	Options       json.RawMessage `json:"options"`
+	Status        string          `json:"status"`
+	Settled       bool            `json:"sessionSettled"`
+	Error         string          `json:"error"`
+	Placeholder   string          `json:"placeholder"`
+	Result        json.RawMessage `json:"result"`
+	PartialResult json.RawMessage `json:"partialResult"`
 }
 
 func (w *worker) read(ready chan struct{}) {
@@ -237,11 +244,19 @@ func (w *worker) handle(f rpcFrame, raw []byte, readyOnce func()) {
 		w.em.Emit(adapter.Event{Kind: adapter.Progress})
 		if f.Type == "message_end" {
 			w.captureAssistantText(f.Message)
+			w.countMessage(f.Message)
 		}
 	case "tool_execution_start":
 		w.em.Emit(adapter.Event{Kind: adapter.ToolStart})
+	case "tool_execution_update":
+		if f.ToolName == "task" {
+			w.countSubagents(f.PartialResult)
+		}
 	case "tool_execution_end":
 		w.em.Emit(adapter.Event{Kind: adapter.ToolEnd})
+		if f.ToolName == "task" {
+			w.countSubagents(f.Result)
+		}
 	case "host_tool_call":
 		w.hostToolCall(f)
 	case "host_tool_cancel":
@@ -265,6 +280,55 @@ func (w *worker) handle(f rpcFrame, raw []byte, readyOnce func()) {
 			w.em.Emit(adapter.Event{Kind: adapter.RunFailed, Text: firstNonEmpty(f.Error, f.Status, "run failed")})
 		}
 	}
+}
+
+// countMessage adds the tokens of one finished assistant message.
+func (w *worker) countMessage(raw json.RawMessage) {
+	var m struct {
+		Role  string `json:"role"`
+		Model string `json:"model"`
+		Usage *struct {
+			Input      int64 `json:"input"`
+			Output     int64 `json:"output"`
+			CacheRead  int64 `json:"cacheRead"`
+			CacheWrite int64 `json:"cacheWrite"`
+			Total      int64 `json:"totalTokens"`
+		} `json:"usage"`
+	}
+	if json.Unmarshal(raw, &m) != nil || m.Role != "assistant" || m.Usage == nil {
+		return
+	}
+	u := m.Usage
+	w.usage.SetModel(m.Model)
+	w.usage.Add(m.Model, protocol.Tokens{Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Total: u.Total})
+	w.em.Emit(adapter.Event{Kind: adapter.UsageUpdated, Usage: w.usage.Snapshot()})
+}
+
+// countSubagents reads the progress of the subagents a task tool call runs.
+func (w *worker) countSubagents(raw json.RawMessage) {
+	var r struct {
+		Details struct {
+			Progress []struct {
+				ID            string `json:"id"`
+				Agent         string `json:"agent"`
+				Status        string `json:"status"`
+				Tokens        int64  `json:"tokens"`
+				ResolvedModel string `json:"resolvedModelIdentity"`
+			} `json:"progress"`
+		} `json:"details"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &r) != nil || len(r.Details.Progress) == 0 {
+		return
+	}
+	for _, p := range r.Details.Progress {
+		// The identity is provider/model; messages name the model alone.
+		_, model, ok := strings.Cut(p.ResolvedModel, "/")
+		if !ok {
+			model = p.ResolvedModel
+		}
+		w.usage.Subagent(protocol.SubagentUsage{ID: p.ID, Type: p.Agent, Model: model, Status: p.Status, Tokens: p.Tokens})
+	}
+	w.em.Emit(adapter.Event{Kind: adapter.UsageUpdated, Usage: w.usage.Snapshot()})
 }
 
 func (w *worker) captureAssistantText(raw json.RawMessage) {

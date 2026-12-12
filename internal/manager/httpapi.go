@@ -58,6 +58,10 @@ func NewHandler(svc *Service, log *slog.Logger) http.Handler {
 		h.reply(w, protocol.OK{OK: true}, svc.Ack(r.Context(), in.Sequence))
 	})
 	mux.HandleFunc("GET /v1/stream", h.stream)
+	mux.HandleFunc("GET /v1/quota", func(w http.ResponseWriter, r *http.Request) {
+		v, err := svc.Quota(r.Context(), r.URL.Query().Get("host"))
+		h.reply(w, v, err)
+	})
 	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, r *http.Request) { h.reply(w, protocol.OK{OK: true}, nil) })
 	return mux
 }

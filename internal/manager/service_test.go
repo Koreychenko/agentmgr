@@ -270,3 +270,29 @@ func TestSSEStreamResumesFromLastEventID(t *testing.T) {
 		t.Fatalf("resume did not continue after 2: %+v", rest)
 	}
 }
+
+func TestUsageShownButNotJournaled(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	r := start(t, svc, "c-usage", "/w")
+	_, before, _ := svc.st.SequenceBounds(ctx)
+	hostEvent(t, svc, r.SessionID, r.RunID, protocol.EvUsageUpdated, protocol.Usage{Model: "m",
+		Total:     protocol.Tokens{Total: 30},
+		Models:    []protocol.ModelUsage{{Model: "m", Tokens: protocol.Tokens{Input: 10, Total: 20}}, {Model: "s", Tokens: protocol.Tokens{Total: 10}}},
+		Subagents: []protocol.SubagentUsage{{ID: "a", Type: "scout", Model: "s", Status: "completed", Tokens: 10}}})
+	if _, after, _ := svc.st.SequenceBounds(ctx); after != before {
+		t.Fatalf("usage was journaled: last sequence %d -> %d", before, after)
+	}
+	list, err := svc.ListSessions(ctx, false)
+	if err != nil || len(list) != 1 || list[0].Usage == nil {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	u := list[0].Usage
+	if u.Model != "m" || u.Total.Total != 30 || len(u.Models) != 2 || u.Subagents[0].Type != "scout" {
+		t.Fatalf("usage = %+v", u)
+	}
+	hostEvent(t, svc, r.SessionID, r.RunID, protocol.EvUsageUpdated, protocol.Usage{Model: "m", Total: protocol.Tokens{Total: 50}})
+	if v, _ := svc.GetSession(ctx, r.SessionID); v.Usage == nil || v.Usage.Total.Total != 50 {
+		t.Fatalf("latest snapshot not kept: %+v", v.Usage)
+	}
+}

@@ -41,6 +41,7 @@ type worker struct {
 	nextReq   int
 	interrupt bool
 	ready     bool // touched only by the reader goroutine
+	usage     adapter.UsageTracker
 }
 
 func start(binary string, spec adapter.StartSpec) (*worker, error) {
@@ -79,7 +80,7 @@ func start(binary string, spec adapter.StartSpec) (*worker, error) {
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("start claude: %w", err)
 	}
-	w := &worker{proc: p, em: adapter.NewEmitter(), cfgPath: dir}
+	w := &worker{proc: p, em: adapter.NewEmitter(), cfgPath: dir, usage: adapter.UsageTracker{SubagentsCounted: true}}
 	go w.read()
 	if err := w.Send(context.Background(), spec.Prompt, protocol.DeliverQueue); err != nil {
 		w.Kill(syscall.SIGKILL)
@@ -137,6 +138,36 @@ type streamFrame struct {
 	IsError   bool            `json:"is_error"`
 	Message   json.RawMessage `json:"message"`
 	Errors    []string        `json:"errors"`
+
+	Model        string                       `json:"model"`
+	ModelUsage   map[string]claudeModelTokens `json:"modelUsage"`
+	TaskID       string                       `json:"task_id"`
+	SubagentType string                       `json:"subagent_type"`
+	Status       string                       `json:"status"`
+	Usage        struct {
+		TotalTokens int64 `json:"total_tokens"`
+	} `json:"usage"`
+	ToolUseResult json.RawMessage `json:"tool_use_result"`
+}
+
+type claudeModelTokens struct {
+	Input      int64 `json:"inputTokens"`
+	Output     int64 `json:"outputTokens"`
+	CacheRead  int64 `json:"cacheReadInputTokens"`
+	CacheWrite int64 `json:"cacheCreationInputTokens"`
+	Thinking   int64 `json:"thinkingTokens"`
+}
+
+type claudeMessageUsage struct {
+	Input      int64 `json:"input_tokens"`
+	Output     int64 `json:"output_tokens"`
+	CacheRead  int64 `json:"cache_read_input_tokens"`
+	CacheWrite int64 `json:"cache_creation_input_tokens"`
+}
+
+func (u claudeMessageUsage) tokens() protocol.Tokens {
+	return protocol.Tokens{Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite,
+		Total: u.Input + u.Output + u.CacheRead + u.CacheWrite}
 }
 
 func (w *worker) read() {
@@ -155,12 +186,33 @@ func (w *worker) read() {
 func (w *worker) handle(f streamFrame) {
 	switch f.Type {
 	case "system":
-		if f.Subtype == "init" && !w.ready {
-			w.ready = true // init repeats on every turn; report readiness once
-			w.em.Emit(adapter.Event{Kind: adapter.Ready, NativeSessionID: f.SessionID})
+		switch f.Subtype {
+		case "init":
+			w.usage.SetModel(f.Model)
+			if !w.ready {
+				w.ready = true // init repeats on every turn; report readiness once
+				w.em.Emit(adapter.Event{Kind: adapter.Ready, NativeSessionID: f.SessionID})
+			}
+			w.emitUsage()
+		case "task_started":
+			w.usage.Subagent(protocol.SubagentUsage{ID: f.TaskID, Type: f.SubagentType, Status: "running"})
+			w.emitUsage()
+		case "task_notification":
+			w.usage.Subagent(protocol.SubagentUsage{ID: f.TaskID, Status: f.Status, Tokens: f.Usage.TotalTokens})
+			w.emitUsage()
 		}
 	case "assistant":
 		w.em.Emit(adapter.Event{Kind: adapter.Progress})
+		var m struct {
+			ID    string             `json:"id"`
+			Model string             `json:"model"`
+			Usage claudeMessageUsage `json:"usage"`
+		}
+		if json.Unmarshal(f.Message, &m) == nil && m.ID != "" {
+			// A message streams as several frames with the same id and usage.
+			w.usage.SetPending(m.ID, m.Model, m.Usage.tokens())
+			w.emitUsage()
+		}
 		if hasBlock(f.Message, "tool_use") {
 			w.em.Emit(adapter.Event{Kind: adapter.ToolStart})
 		}
@@ -168,7 +220,28 @@ func (w *worker) handle(f streamFrame) {
 		if hasBlock(f.Message, "tool_result") {
 			w.em.Emit(adapter.Event{Kind: adapter.ToolEnd})
 		}
+		var r struct {
+			AgentID       string `json:"agentId"`
+			AgentType     string `json:"agentType"`
+			ResolvedModel string `json:"resolvedModel"`
+			Status        string `json:"status"`
+			TotalTokens   int64  `json:"totalTokens"`
+		}
+		if len(f.ToolUseResult) > 0 && json.Unmarshal(f.ToolUseResult, &r) == nil && r.AgentID != "" {
+			w.usage.Subagent(protocol.SubagentUsage{ID: r.AgentID, Type: r.AgentType, Model: r.ResolvedModel, Status: r.Status, Tokens: r.TotalTokens})
+			w.emitUsage()
+		}
 	case "result":
+		if len(f.ModelUsage) > 0 {
+			// Cumulative for the process, subagents included.
+			by := map[string]protocol.Tokens{}
+			for model, t := range f.ModelUsage {
+				by[model] = protocol.Tokens{Input: t.Input, Output: t.Output, CacheRead: t.CacheRead, CacheWrite: t.CacheWrite,
+					Reasoning: t.Thinking, Total: t.Input + t.Output + t.CacheRead + t.CacheWrite}
+			}
+			w.usage.ReplaceAll(by)
+			w.emitUsage()
+		}
 		w.mu.Lock()
 		interrupted := w.interrupt
 		w.interrupt = false
@@ -182,6 +255,10 @@ func (w *worker) handle(f streamFrame) {
 			w.em.Emit(adapter.Event{Kind: adapter.RunCompleted, Text: f.Result})
 		}
 	}
+}
+
+func (w *worker) emitUsage() {
+	w.em.Emit(adapter.Event{Kind: adapter.UsageUpdated, Usage: w.usage.Snapshot()})
 }
 
 func hasBlock(msg json.RawMessage, typ string) bool {

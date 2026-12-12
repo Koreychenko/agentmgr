@@ -33,6 +33,7 @@ const (
 	OpAck           = "ack"
 	OpWorkerRequest = "worker_request"
 	OpPing          = "ping"
+	OpQuota         = "quota"
 )
 
 // Request bodies.

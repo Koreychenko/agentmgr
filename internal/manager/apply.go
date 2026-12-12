@@ -40,6 +40,13 @@ func (s *Service) ApplyHostEvent(ctx context.Context, host, instance string, ev 
 		payload := ev.Payload
 		reason := ev.Reason
 
+		if ev.Type == protocol.EvUsageUpdated {
+			// Bookkeeping for list_sessions/get_session, not a journal event.
+			if err := tx.SetUsage(ses.SessionID, ev.Payload); err != nil {
+				return err
+			}
+			return tx.SaveSession(ses)
+		}
 		switch ev.Type {
 		case protocol.EvSessionReady:
 			var p protocol.ReadyPayload

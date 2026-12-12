@@ -30,6 +30,7 @@ const (
 	RunFailed
 	RunCancelled
 	TaskCompleted
+	UsageUpdated // Usage holds a fresh snapshot
 )
 
 // Reply answers a question or permission request raised by the worker.
@@ -49,6 +50,7 @@ type Event struct {
 	Action          string
 	Input           json.RawMessage
 	NativeSessionID string
+	Usage           *protocol.Usage
 	// Respond delivers the controller's decision for Question/Permission events.
 	Respond func(Reply) error
 }

@@ -59,6 +59,8 @@ type worker struct {
 	nextID       int
 	pending      map[string]chan rpcMessage // our requests awaiting a response, by id
 	threadID     string
+	model        string
+	usage        adapter.UsageTracker
 	turnID       string   // active turn ("" when idle)
 	doneTurn     string   // last completed turn, to ignore a late turn/start response
 	starting     bool     // turn/start sent, turn id not known yet
@@ -117,13 +119,15 @@ func start(ctx context.Context, binary string, args []string, spec adapter.Start
 		Thread struct {
 			ID string `json:"id"`
 		} `json:"thread"`
+		Model string `json:"model"`
 	}
 	if err := json.Unmarshal(res, &ts); err != nil || ts.Thread.ID == "" {
 		return fail("thread/start", fmt.Errorf("no thread id in %s", res))
 	}
 	w.mu.Lock()
-	w.threadID = ts.Thread.ID
+	w.threadID, w.model = ts.Thread.ID, ts.Model
 	w.mu.Unlock()
+	w.usage.SetModel(ts.Model)
 	w.em.Emit(adapter.Event{Kind: adapter.Ready, NativeSessionID: ts.Thread.ID})
 	if err := w.Send(ctx, spec.Prompt, protocol.DeliverQueue); err != nil {
 		return fail("turn/start", err)
@@ -340,6 +344,11 @@ type threadItem struct {
 	Type    string `json:"type"`
 	Text    string `json:"text"`
 	Command string `json:"command"`
+	// subAgentActivity
+	Kind          string `json:"kind"`
+	AgentThreadID string `json:"agentThreadId"`
+	AgentPath     string `json:"agentPath"`
+	Model         string `json:"model"`
 }
 
 // toolItems are thread items that represent tool work (tracked for the tool deadline).
@@ -349,6 +358,19 @@ var toolItems = map[string]bool{
 }
 
 func (w *worker) notification(m rpcMessage) {
+	var scope struct {
+		ThreadID string `json:"threadId"`
+	}
+	_ = json.Unmarshal(m.Params, &scope)
+	if m.Method == "thread/tokenUsage/updated" {
+		w.tokenUsage(scope.ThreadID, m.Params)
+		return
+	}
+	if scope.ThreadID != "" && scope.ThreadID != w.thread() {
+		// A subagent's own thread: its turns and messages are not the worker's.
+		w.progress(false)
+		return
+	}
 	switch m.Method {
 	case "turn/started":
 		var p struct {
@@ -374,6 +396,14 @@ func (w *worker) notification(m rpcMessage) {
 			}
 			w.em.Emit(adapter.Event{Kind: kind})
 		}
+		if p.Item.Type == "subAgentActivity" && p.Item.AgentThreadID != "" {
+			status := p.Item.Kind
+			if status == "started" {
+				status = "running"
+			}
+			w.usage.Subagent(protocol.SubagentUsage{ID: p.Item.AgentThreadID, Type: p.Item.AgentPath, Model: p.Item.Model, Status: status})
+			w.em.Emit(adapter.Event{Kind: adapter.UsageUpdated, Usage: w.usage.Snapshot()})
+		}
 		if m.Method == "item/completed" && p.Item.Type == "agentMessage" && strings.TrimSpace(p.Item.Text) != "" {
 			w.mu.Lock()
 			w.lastText = p.Item.Text
@@ -394,6 +424,37 @@ func (w *worker) notification(m rpcMessage) {
 			w.progress(false)
 		}
 	}
+}
+
+// tokenUsage records a thread's cumulative token use: the worker's own thread
+// counts for its model, any other thread is a subagent's.
+func (w *worker) tokenUsage(threadID string, params json.RawMessage) {
+	var p struct {
+		TokenUsage struct {
+			Total struct {
+				Total     int64 `json:"totalTokens"`
+				Input     int64 `json:"inputTokens"`
+				Cached    int64 `json:"cachedInputTokens"`
+				CacheW    int64 `json:"cacheWriteInputTokens"`
+				Output    int64 `json:"outputTokens"`
+				Reasoning int64 `json:"reasoningOutputTokens"`
+			} `json:"total"`
+		} `json:"tokenUsage"`
+	}
+	if json.Unmarshal(params, &p) != nil || threadID == "" {
+		return
+	}
+	t := p.TokenUsage.Total
+	if threadID == w.thread() {
+		w.mu.Lock()
+		model := w.model
+		w.mu.Unlock()
+		w.usage.Set(model, protocol.Tokens{Input: max(t.Input-t.Cached, 0), Output: t.Output, CacheRead: t.Cached,
+			CacheWrite: t.CacheW, Reasoning: t.Reasoning, Total: t.Total})
+	} else {
+		w.usage.Subagent(protocol.SubagentUsage{ID: threadID, Tokens: t.Total})
+	}
+	w.em.Emit(adapter.Event{Kind: adapter.UsageUpdated, Usage: w.usage.Snapshot()})
 }
 
 func (w *worker) turnCompleted(params json.RawMessage) {

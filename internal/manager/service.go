@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -384,6 +385,14 @@ func (s *Service) view(ctx context.Context, ses store.Session) (protocol.Session
 	if err != nil {
 		return v, err
 	}
+	if raw, err := s.st.Usage(ctx, ses.SessionID); err != nil {
+		return v, err
+	} else if len(raw) > 0 {
+		var u protocol.Usage
+		if json.Unmarshal(raw, &u) == nil {
+			v.Usage = &u
+		}
+	}
 	for _, r := range reqs {
 		if r.Kind == "question" {
 			var q protocol.QuestionPayload
@@ -434,6 +443,43 @@ func (s *Service) GetSession(ctx context.Context, id string) (protocol.SessionVi
 		return protocol.SessionView{}, err
 	}
 	return s.view(ctx, ses)
+}
+
+// Quota asks every host (or only host) for its subscription quota. A host that
+// cannot answer gets a report with the error.
+func (s *Service) Quota(ctx context.Context, host string) (protocol.QuotaView, error) {
+	names := make([]string, 0, len(s.hosts))
+	for name := range s.hosts {
+		if host == "" || name == host {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return protocol.QuotaView{}, protocol.Errorf(protocol.ErrHostUnknown, "unknown host %q", host)
+	}
+	sort.Strings(names)
+	results := make([][]protocol.QuotaReport, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var reps []protocol.QuotaReport
+			if err := s.hosts[name].Call(ctx, link.OpQuota, nil, &reps); err != nil {
+				reps = []protocol.QuotaReport{{Error: "host did not answer: " + err.Error()}}
+			}
+			for j := range reps {
+				reps[j].Host = name
+			}
+			results[i] = reps
+		}()
+	}
+	wg.Wait()
+	view := protocol.QuotaView{Reports: []protocol.QuotaReport{}}
+	for _, r := range results {
+		view.Reports = append(view.Reports, r...)
+	}
+	return view, nil
 }
 
 // GetResult returns the stored result of a run.

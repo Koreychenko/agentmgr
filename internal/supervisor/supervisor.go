@@ -19,6 +19,7 @@ import (
 	"github.com/koreychenko/agentmgr/internal/config"
 	"github.com/koreychenko/agentmgr/internal/link"
 	"github.com/koreychenko/agentmgr/internal/protocol"
+	"github.com/koreychenko/agentmgr/internal/quota"
 )
 
 // Supervisor manages the workers of one host.
@@ -68,6 +69,26 @@ type wstate struct {
 	toolsActive  int
 	unresponsive bool
 	stalled      bool
+	usage        *protocol.Usage // latest snapshot not yet sent, or nil
+	usageSentAt  time.Time
+}
+
+// usageEvery limits how often a worker's usage snapshot is sent to the manager.
+const usageEvery = 5 * time.Second
+
+// flushUsage sends the latest usage snapshot if there is one and force is set
+// or the last one went out at least usageEvery ago.
+func (s *Supervisor) flushUsage(ws *wstate, force bool) {
+	ws.mu.Lock()
+	u := ws.usage
+	if u == nil || (!force && time.Since(ws.usageSentAt) < usageEvery) {
+		ws.mu.Unlock()
+		return
+	}
+	ws.usage, ws.usageSentAt = nil, time.Now()
+	runID := ws.runID
+	ws.mu.Unlock()
+	s.emit(ws.sessionID, runID, ws.generation, protocol.EvUsageUpdated, "", u)
 }
 
 func (ws *wstate) waiting() bool {
@@ -88,7 +109,11 @@ func (s *Supervisor) emit(sessionID, runID string, gen int64, typ protocol.Event
 	close(s.notify)
 	s.notify = make(chan struct{})
 	s.mu.Unlock()
-	s.log.Info("event", "type", typ, "session", sessionID, "run", runID, "seq", ev.HostSeq, "reason", reason)
+	level := slog.LevelInfo
+	if typ == protocol.EvUsageUpdated {
+		level = slog.LevelDebug
+	}
+	s.log.Log(context.Background(), level, "event", "type", typ, "session", sessionID, "run", runID, "seq", ev.HostSeq, "reason", reason)
 }
 
 // eventsAfter returns journal entries after seq and a channel closed on the next append.
@@ -174,6 +199,8 @@ func (s *Supervisor) Handle(ctx context.Context, op string, body json.RawMessage
 		return s.snapshot(), nil
 	case link.OpPing:
 		return nil, nil
+	case link.OpQuota:
+		return quota.Collect(ctx, s.cfg.OMPBinary, s.cfg.CodexBinary), nil
 	case link.OpAck:
 		var in link.Ack
 		if err := json.Unmarshal(body, &in); err != nil {
@@ -434,6 +461,13 @@ func (s *Supervisor) pump(ws *wstate) {
 			s.addPending(ws, "permission", ev)
 		case adapter.QuestionCancelled, adapter.PermissionCancelled:
 			s.cancelPending(ws, ev.NativeID)
+		case adapter.UsageUpdated:
+			if ev.Usage != nil {
+				ws.mu.Lock()
+				ws.usage = ev.Usage
+				ws.mu.Unlock()
+				s.flushUsage(ws, false)
+			}
 		case adapter.TaskCompleted:
 			s.emit(ws.sessionID, runID, ws.generation, protocol.EvTaskCompleted, "worker_reported",
 				protocol.TaskCompletedPayload{Summary: ev.Text})
@@ -446,6 +480,7 @@ func (s *Supervisor) pump(ws *wstate) {
 			} else if ev.Kind == adapter.RunCancelled {
 				typ, state = protocol.EvRunCancelled, protocol.RunCancelled
 			}
+			s.flushUsage(ws, true)
 			ws.mu.Lock()
 			ws.run, ws.toolsActive, ws.stalled = state, 0, false
 			ws.mu.Unlock()
@@ -473,6 +508,7 @@ func (s *Supervisor) clearStall(ws *wstate) {
 // exited records the end of a worker process.
 func (s *Supervisor) exited(ws *wstate) {
 	st := ws.w.Exit()
+	s.flushUsage(ws, true)
 	ws.mu.Lock()
 	closing, run, runID := ws.closing, ws.run, ws.runID
 	pending := ws.pending
@@ -523,6 +559,7 @@ func (s *Supervisor) watch(ws *wstate) {
 			return
 		case <-tick.C:
 		}
+		s.flushUsage(ws, false)
 		now := time.Now()
 		ws.mu.Lock()
 		w, ready, run, runID := ws.w, ws.ready, ws.run, ws.runID

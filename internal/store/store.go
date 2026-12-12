@@ -78,6 +78,10 @@ CREATE TABLE IF NOT EXISTS requests (
 	status     TEXT NOT NULL,
 	resolution TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS session_usage (
+	session_id TEXT PRIMARY KEY,
+	usage      BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS host_cursors (
 	host     TEXT PRIMARY KEY,
 	instance TEXT NOT NULL,
@@ -376,6 +380,23 @@ func (t *Tx) SaveSession(s Session) error {
 		s.NativeSessionID, s.Generation, string(s.Health), string(s.Run), string(s.Outcome), s.CurrentRunID, caps,
 		ts(s.LastContactAt), boolInt(s.Closing), closed, s.SessionID)
 	return err
+}
+
+// SetUsage stores the latest usage snapshot of a session (JSON).
+func (t *Tx) SetUsage(sessionID string, usage []byte) error {
+	_, err := t.tx.Exec(`INSERT INTO session_usage (session_id, usage) VALUES (?,?)
+		ON CONFLICT(session_id) DO UPDATE SET usage=excluded.usage`, sessionID, usage)
+	return err
+}
+
+// Usage reads the latest usage snapshot of a session (nil if none).
+func (s *Store) Usage(ctx context.Context, sessionID string) ([]byte, error) {
+	var b []byte
+	err := s.db.QueryRowContext(ctx, `SELECT usage FROM session_usage WHERE session_id = ?`, sessionID).Scan(&b)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return b, err
 }
 
 func boolInt(b bool) int {
