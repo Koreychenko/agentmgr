@@ -43,6 +43,7 @@ commands:
   worker-tools        MCP server injected into Claude workers (stdio)
   omp [omp args]      start an interactive OMP session as the controlling agent
   claude [claude args] start an interactive Claude Code session as the controlling agent
+  codex [codex args]  start an interactive Codex session as the controlling agent
   claude-wait         event waiter run by the hooks of "agentmgr claude" (internal)
   tools               print the controller tool definitions (JSON)
   call <tool>         run a controller tool with JSON arguments from stdin
@@ -90,10 +91,14 @@ func run(ctx context.Context, cmd string, args []string) error {
 		}
 		return runSupervisor(ctx, cfg, logger())
 	case "mcp":
+		socket := fs.String("socket", "", "manager socket (overrides the config; set by launchers whose agent filters the environment)")
 		_ = fs.Parse(args)
 		cfg, err := config.Load(*cfgPath)
 		if err != nil {
 			return err
+		}
+		if *socket != "" {
+			cfg.ManagerSocket = *socket
 		}
 		mcpserver.Version = version
 		return mcpserver.New(manager.NewClient(cfg.ManagerSocket)).Run(ctx, &mcp.StdioTransport{})
@@ -115,6 +120,12 @@ func run(ctx context.Context, cmd string, args []string) error {
 			return err
 		}
 		return launchClaude(ctx, cfg, args)
+	case "codex":
+		cfg, err := config.Load(config.DefaultPath())
+		if err != nil {
+			return err
+		}
+		return launchCodex(ctx, cfg, args)
 	case "claude-wait":
 		cfg, err := config.Load(config.DefaultPath())
 		if err != nil {
