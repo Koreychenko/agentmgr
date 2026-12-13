@@ -1,7 +1,9 @@
-// Package claude drives `claude -p` in stream-json mode. Questions,
-// permissions and explicit task completion arrive through the agentmgr
-// worker-tools MCP server (see internal/workertools), which talks to the
-// supervisor directly; this adapter handles the process and its stdout.
+// Package claude drives `claude -p` in stream-json mode. Questions and
+// explicit task completion arrive through the agentmgr worker-tools MCP
+// server, and permission prompts through a PermissionRequest hook that runs
+// `agentmgr worker-tools --permission-hook` (see internal/workertools); both
+// talk to the supervisor directly. This adapter handles the process and its
+// stdout.
 package claude
 
 import (
@@ -26,9 +28,9 @@ import (
 const MCPServerName = "agentmgr"
 
 // Starter returns an adapter.Starter using the given claude binary.
-func Starter(binary string) adapter.Starter {
+func Starter(binary, mode string) adapter.Starter {
 	return func(ctx context.Context, spec adapter.StartSpec) (adapter.Worker, error) {
-		return start(binary, spec)
+		return start(binary, mode, spec)
 	}
 }
 
@@ -44,7 +46,7 @@ type worker struct {
 	usage     adapter.UsageTracker
 }
 
-func start(binary string, spec adapter.StartSpec) (*worker, error) {
+func start(binary, mode string, spec adapter.StartSpec) (*worker, error) {
 	cfg := map[string]any{"mcpServers": map[string]any{
 		MCPServerName: map[string]any{
 			"command": spec.SelfBinary,
@@ -58,6 +60,13 @@ func start(binary string, spec adapter.StartSpec) (*worker, error) {
 	cfgPath := filepath.Join(dir, "mcp.json")
 	b, _ := json.Marshal(cfg)
 	if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+	settingsPath := filepath.Join(dir, "settings.json")
+	b, _ = json.Marshal(hookSettings(spec))
+	if err := os.WriteFile(settingsPath, b, 0o600); err != nil {
+		_ = os.RemoveAll(dir)
 		return nil, err
 	}
 	sessionUUID := uuid.NewString()
@@ -67,12 +76,15 @@ func start(binary string, spec adapter.StartSpec) (*worker, error) {
 		"--verbose",
 		"--session-id", sessionUUID,
 		"--mcp-config", cfgPath,
-		"--permission-prompt-tool", "mcp__"+MCPServerName+"__permission_prompt",
+		"--settings", settingsPath,
 		"--allowedTools", "mcp__"+MCPServerName+"__ask_controller,mcp__"+MCPServerName+"__report_task_complete",
 		"--append-system-prompt", "You run as a background worker supervised by a controlling agent. "+
 			"When you need a decision or information from the user, call the mcp__agentmgr__ask_controller tool and wait for the answer; do not ask in plain text. "+
 			"When the whole delegated task is finished, call mcp__agentmgr__report_task_complete with a short summary.",
 	)
+	if mode != "" {
+		cmd.Args = append(cmd.Args, "--permission-mode", mode)
+	}
 	cmd.Dir = spec.Cwd
 	cmd.Env = append(os.Environ(), "AGENTMGR_WORKER=1", "AGENTMGR_SESSION_ID="+spec.SessionID)
 	p, err := adapter.StartProc(cmd)
@@ -88,6 +100,30 @@ func start(binary string, spec adapter.StartSpec) (*worker, error) {
 	}
 	return w, nil
 }
+
+// permissionHookTimeout bounds how long one permission request may wait for
+// the controller; when it runs out Claude Code denies the request.
+const permissionHookTimeout = 24 * 60 * 60 // seconds
+
+// hookSettings is the extra settings layer (--settings) that routes every
+// permission prompt of the worker to the controller through a
+// PermissionRequest hook. Claude Code merges it with the user's and the
+// project's settings, so their permission rules (deny and ask first) and
+// their own hooks stay in force; it changes no permission mode or rule.
+// Without a decision from a hook a headless worker denies the request.
+func hookSettings(spec adapter.StartSpec) map[string]any {
+	command := strings.Join([]string{shellQuote(spec.SelfBinary), "worker-tools", "--permission-hook",
+		"--session", shellQuote(spec.SessionID), "--socket", shellQuote(spec.SupervisorSocket)}, " ")
+	return map[string]any{"hooks": map[string]any{
+		"PermissionRequest": []any{map[string]any{
+			"matcher": "*",
+			"hooks":   []any{map[string]any{"type": "command", "command": command, "timeout": permissionHookTimeout}},
+		}},
+	}}
+}
+
+// shellQuote quotes s as one POSIX shell word.
+func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 func (w *worker) PID() int                     { return w.proc.PID() }
 func (w *worker) Events() <-chan adapter.Event { return w.em.C() }

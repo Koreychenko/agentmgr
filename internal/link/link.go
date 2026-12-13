@@ -64,6 +64,7 @@ type PermissionInput struct {
 	PermissionID string `json:"permission_id"`
 	Allow        bool   `json:"allow"`
 	Message      string `json:"message,omitempty"`
+	Option       string `json:"option,omitempty"` // chosen permission option id; empty: one-time
 }
 
 type SessionRef struct {
@@ -108,12 +109,18 @@ type WorkerRequest struct {
 	Options   []string        `json:"options,omitempty"`
 	Action    string          `json:"action,omitempty"`
 	Input     json.RawMessage `json:"input,omitempty"`
+	// PermissionOptions carries the agent's native permission suggestions
+	// for a permission request (see protocol.PermissionPayload).
+	PermissionOptions []protocol.PermissionOption `json:"permission_options,omitempty"`
 }
 
 type WorkerReply struct {
 	Text    string `json:"text,omitempty"`
 	Allow   bool   `json:"allow,omitempty"`
 	Message string `json:"message,omitempty"`
+	// UpdatedPermissions holds the chosen native permission update(s),
+	// verbatim, as a JSON array; empty for a one-time decision.
+	UpdatedPermissions json.RawMessage `json:"updated_permissions,omitempty"`
 }
 
 // HostEvent is an event observed by a supervisor, numbered per supervisor instance.

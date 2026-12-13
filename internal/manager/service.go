@@ -284,7 +284,7 @@ func (s *Service) SendMessage(ctx context.Context, req protocol.SendMessageReque
 // AnswerQuestion resolves an open question and forwards the answer to the original worker.
 func (s *Service) AnswerQuestion(ctx context.Context, req protocol.AnswerQuestionRequest) (protocol.OK, error) {
 	return command(ctx, s, req.CommandID, "answer_question", req, func() (protocol.OK, error) {
-		return protocol.OK{OK: true}, s.resolveRequest(ctx, req.QuestionID, "question", "answered", func(ses store.Session, h HostLink) error {
+		return protocol.OK{OK: true}, s.resolveRequest(ctx, req.QuestionID, "question", "answered", nil, func(ses store.Session, h HostLink) error {
 			return h.Call(ctx, link.OpAnswer, link.AnswerInput{SessionID: ses.SessionID, QuestionID: req.QuestionID, Answer: req.Answer}, nil)
 		})
 	})
@@ -296,17 +296,30 @@ func (s *Service) ResolvePermission(ctx context.Context, req protocol.ResolvePer
 	if req.Allow {
 		resolution = "allowed"
 	}
+	// A chosen option must be one the worker offered for this request. It is
+	// checked inside the resolving transaction, so an invalid choice leaves
+	// the request open for a corrected answer.
+	check := func(r store.Request) (string, error) {
+		var p protocol.PermissionPayload
+		if err := json.Unmarshal(r.Payload, &p); err != nil {
+			return "", err
+		}
+		_, err := protocol.CheckPermissionOption(p.Options, req.Allow, req.Option)
+		return req.Option, err
+	}
 	return command(ctx, s, req.CommandID, "resolve_permission", req, func() (protocol.OK, error) {
-		return protocol.OK{OK: true}, s.resolveRequest(ctx, req.PermissionID, "permission", resolution, func(ses store.Session, h HostLink) error {
-			return h.Call(ctx, link.OpPermission, link.PermissionInput{SessionID: ses.SessionID, PermissionID: req.PermissionID, Allow: req.Allow, Message: req.Message}, nil)
+		return protocol.OK{OK: true}, s.resolveRequest(ctx, req.PermissionID, "permission", resolution, check, func(ses store.Session, h HostLink) error {
+			return h.Call(ctx, link.OpPermission, link.PermissionInput{SessionID: ses.SessionID, PermissionID: req.PermissionID, Allow: req.Allow, Message: req.Message, Option: req.Option}, nil)
 		})
 	})
 }
 
 // resolveRequest wins the request atomically in the store first, so a
 // concurrent close/withdrawal and this answer cannot both take effect; only
-// then is the decision forwarded.
-func (s *Service) resolveRequest(ctx context.Context, id, kind, resolution string, forward func(store.Session, HostLink) error) error {
+// then is the decision forwarded. check, if set, validates the decision
+// against the stored request inside the same transaction and returns the
+// chosen option to record; an error rolls the resolution back.
+func (s *Service) resolveRequest(ctx context.Context, id, kind, resolution string, check func(store.Request) (string, error), forward func(store.Session, HostLink) error) error {
 	var ses store.Session
 	var req store.Request
 	err := s.st.InTx(ctx, func(tx *store.Tx) error {
@@ -314,6 +327,12 @@ func (s *Service) resolveRequest(ctx context.Context, id, kind, resolution strin
 		req, err = tx.ResolveRequest(id, kind, resolution)
 		if err != nil {
 			return err
+		}
+		var option string
+		if check != nil {
+			if option, err = check(req); err != nil {
+				return err
+			}
 		}
 		ses, err = tx.GetSession(req.SessionID)
 		if err != nil {
@@ -329,7 +348,7 @@ func (s *Service) resolveRequest(ctx context.Context, id, kind, resolution strin
 		if kind == "permission" {
 			typ = protocol.EvPermissionResolved
 		}
-		return appendEvent(tx, &ses, req.RunID, typ, "controller", protocol.ResolvedPayload{ID: id, Resolution: resolution, By: "controller"}, time.Time{})
+		return appendEvent(tx, &ses, req.RunID, typ, "controller", protocol.ResolvedPayload{ID: id, Resolution: resolution, By: "controller", Option: option}, time.Time{})
 	})
 	if err != nil {
 		return err

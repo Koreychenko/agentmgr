@@ -90,7 +90,7 @@ func newServer(c *manager.Client, opts *mcp.ServerOptions) *mcp.Server {
 			out, err := c.AnswerQuestion(ctx, in)
 			return nil, out, err
 		})
-	mcp.AddTool(s, mcpschema.Tool[protocol.ResolvePermissionRequest, protocol.OK]("resolve_permission", "Allow or deny one exact permission request by permission_id, only within the authority you already have (ask the user otherwise)."+idemNote),
+	mcp.AddTool(s, mcpschema.Tool[protocol.ResolvePermissionRequest, protocol.OK]("resolve_permission", "Allow or deny one exact permission request by permission_id, only within the authority you already have (ask the user otherwise). By default the decision is one-time. A request may list options: the agent's own suggested permission updates, shown verbatim with their type, scope and destination. Passing one with allow=true applies exactly that update. Updates can widen what the worker may do without asking (setMode, addDirectories, rules), and a destination other than session writes a settings file that outlives the session. Choose an option only when the user explicitly approved that exact update for that destination; never to save asking."+idemNote),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in protocol.ResolvePermissionRequest) (*mcp.CallToolResult, protocol.OK, error) {
 			out, err := c.ResolvePermission(ctx, in)
 			return nil, out, err

@@ -18,6 +18,16 @@ func TestDescribeQuestion(t *testing.T) {
 	}
 }
 
+func TestDescribePermission(t *testing.T) {
+	ev := protocol.Event{Type: protocol.EvPermissionRequired, Payload: json.RawMessage(`{"permission_id":"p","options":[{"id":"s1","update":{"mode":"acceptEdits","destination":"session"}}]}`)}
+	got := Describe(ev)
+	for _, want := range []string{`"s1"`, `"acceptEdits"`, `"session"`, "explicit user consent"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %s", want, got)
+		}
+	}
+}
+
 func TestBookkeepingIsNotSignificant(t *testing.T) {
 	for _, typ := range []protocol.EventType{protocol.EvSessionStarting, protocol.EvRunStarted, protocol.EvSessionReady, protocol.EvInputResolved} {
 		if Significant[typ] {

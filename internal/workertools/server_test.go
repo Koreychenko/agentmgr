@@ -2,7 +2,6 @@ package workertools
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -50,20 +49,19 @@ func TestAskControllerReturnsAnswer(t *testing.T) {
 	}
 }
 
-func TestPermissionPromptAcceptsObjectInputAndFormatsDecision(t *testing.T) {
-	allow := true
-	cs := connect(t, func(_ context.Context, r link.WorkerRequest) (link.WorkerReply, error) {
-		return link.WorkerReply{Allow: allow, Message: "no"}, nil
-	})
-	args := map[string]any{"tool_name": "Bash", "input": map[string]any{"command": "ls"}}
-	var d map[string]any
-	_ = json.Unmarshal([]byte(callText(t, cs, "permission_prompt", args)), &d)
-	if d["behavior"] != "allow" || d["updatedInput"].(map[string]any)["command"] != "ls" {
-		t.Fatalf("allow decision = %v", d)
+// Permission prompts go through the PermissionRequest hook only; a second
+// channel would ask the controller twice for one tool call.
+func TestToolsAreExactlyAskAndComplete(t *testing.T) {
+	cs := connect(t, func(context.Context, link.WorkerRequest) (link.WorkerReply, error) { return link.WorkerReply{}, nil })
+	res, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	allow = false
-	_ = json.Unmarshal([]byte(callText(t, cs, "permission_prompt", args)), &d)
-	if d["behavior"] != "deny" || d["message"] != "no" {
-		t.Fatalf("deny decision = %v", d)
+	got := map[string]bool{}
+	for _, tl := range res.Tools {
+		got[tl.Name] = true
+	}
+	if len(got) != 2 || !got["ask_controller"] || !got["report_task_complete"] {
+		t.Fatalf("tools = %v, want exactly {ask_controller, report_task_complete}", got)
 	}
 }

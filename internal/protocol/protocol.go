@@ -122,14 +122,44 @@ type QuestionPayload struct {
 type PermissionPayload struct {
 	PermissionID string          `json:"permission_id"`
 	Action       string          `json:"action"`
-	Scope        string          `json:"scope,omitempty"`
 	Input        json.RawMessage `json:"input,omitempty"`
+	// Options are the agent's own suggestions for remembering an allow
+	// (Claude Code's permission_suggestions), offered besides the default
+	// one-time decision. Empty means only one-time decisions are possible.
+	Options []PermissionOption `json:"options,omitempty"`
+}
+
+// PermissionOption is one native permission update the agent suggested for
+// a request. Update is kept verbatim — including its type, scope and
+// destination — so choosing it has exactly the agent's meaning.
+type PermissionOption struct {
+	ID     string          `json:"id"`
+	Update json.RawMessage `json:"update"`
+}
+
+// CheckPermissionOption validates a decision against the request's offered
+// options and returns the chosen option (nil for a one-time decision).
+// Denials are always one-time.
+func CheckPermissionOption(offered []PermissionOption, allow bool, option string) (*PermissionOption, error) {
+	if option == "" {
+		return nil, nil
+	}
+	if !allow {
+		return nil, Errorf(ErrInvalidArgument, "a denial is always one-time; option %q needs allow=true", option)
+	}
+	for i := range offered {
+		if offered[i].ID == option {
+			return &offered[i], nil
+		}
+	}
+	return nil, Errorf(ErrInvalidArgument, "option %q is not offered for this permission", option)
 }
 
 type ResolvedPayload struct {
 	ID         string `json:"id"`
-	Resolution string `json:"resolution"` // answered | allowed | denied | cancelled | closed
-	By         string `json:"by"`         // controller | worker | manager
+	Resolution string `json:"resolution"`       // answered | allowed | denied | cancelled | closed
+	By         string `json:"by"`               // controller | worker | manager
+	Option     string `json:"option,omitempty"` // chosen permission option, if any
 }
 
 type FailurePayload struct {
@@ -295,6 +325,7 @@ type ResolvePermissionRequest struct {
 	PermissionID string `json:"permission_id"`
 	Allow        bool   `json:"allow"`
 	Message      string `json:"message,omitempty"`
+	Option       string `json:"option,omitempty" jsonschema:"optional id of one of the permission's options (the agent's own suggested permission update, applied verbatim with its own scope and destination); omit for a one-time decision; never with allow=false"`
 }
 
 type InterruptRunRequest struct {
