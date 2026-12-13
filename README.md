@@ -1,6 +1,7 @@
 # agentmgr — менеджер фоновых агентов (прототип)
 
-Управляющая сессия (OMP, Claude Code или Codex) запускает фоновые сессии OMP, Claude Code и Codex — на этой
+Управляющая сессия (OMP, Claude Code или Codex) запускает фоновые сессии OMP, Claude Code, Codex, Cline и
+Hermes Agent — на этой
 машине или на удалённых Linux-хостах по ssh — через MCP и
 **автоматически** получает в ту же сессию их вопросы, запросы разрешений, результаты и сбои — без
 polling'а и без tmux/scraping терминала.
@@ -17,12 +18,14 @@ polling'а и без tmux/scraping терминала.
           локальный supervisor    `agentmgr supervisor` на host-a       `agentmgr supervisor` на host-b
            ├─ omp --mode rpc        (systemd --user)                      (systemd --user)
            ├─ claude -p stream-json  ├─ omp / claude / codex               ├─ omp / claude / codex
-           └─ codex app-server       …                                     …
+           ├─ codex app-server       …                                     …
+           └─ cline --acp / hermes acp (ACP)
 ```
 
 ## Установка
 
-Нужны Linux с `systemd --user`, Go 1.26 и хотя бы один из агентов (`omp`, `claude`, `codex`) в `PATH`.
+Нужны Linux с `systemd --user`, Go 1.26 и хотя бы один из агентов (`omp`, `claude`, `codex`, `cline`,
+`hermes`) в `PATH`. Cline и Hermes — только воркеры, см. [docs/acp-workers.md](docs/acp-workers.md).
 
 ```bash
 make install-local     # бинарник в ~/.local/bin, менеджер как systemd --user сервис
@@ -42,7 +45,7 @@ make install-local     # бинарник в ~/.local/bin, менеджер ка
 
 - Linux x86_64 или arm64 с `systemd --user`;
 - вход по ssh **без пароля** (ключ или ssh-agent): `ssh <цель> true` должен проходить без вопросов;
-- установленные на хосте агенты (`omp`, `claude`, `codex`) с их собственными логинами и настройками —
+- установленные на хосте агенты (`omp`, `claude`, `codex`, `cline`, `hermes`) с их собственными логинами и настройками —
   agentmgr их не ставит и не настраивает.
 
 Подключение — одной командой, имя хоста вы выбираете сами (оно же `host` в `start_session`):
@@ -124,7 +127,8 @@ agentmgr codex [аргументы codex]
 модель, токены всего и по моделям (вход без кэша, выход, чтение и запись кэша, рассуждения) и субагентов
 (тип, модель, статус, токены). Токены субагентов входят в итог; у субагентов OMP известен только их общий
 итог. Данные берутся из протокола агента (Claude — `modelUsage` и события задач; OMP — `message_end` и прогресс
-инструмента `task`; Codex — `thread/tokenUsage/updated` и `subAgentActivity`). Супервизор отправляет снимок
+инструмента `task`; Codex — `thread/tokenUsage/updated` и `subAgentActivity`; Hermes — `usage` ответа
+ACP `session/prompt`; Cline токены по ACP не сообщает). Супервизор отправляет снимок
 не чаще раза в 5 с и перед концом run; менеджер хранит последний снимок, в журнал событий он не попадает.
 Стоимость не считается.
 
@@ -137,11 +141,14 @@ agentmgr codex [аргументы codex]
 
 - **Вопросы.** OMP-воркер получает host-tool `ask_controller` (RPC `set_host_tools`); Codex-воркер —
   dynamic tool `ask_controller` (`thread/start{dynamicTools}`, нужен `experimentalApi`); Claude-воркер —
-  MCP-инструмент `ask_controller` из `agentmgr worker-tools`. Собственный `request_user_input` Codex
+  MCP-инструмент `ask_controller` из `agentmgr worker-tools`; Hermes-воркер — он же, переданный в ACP
+  `session/new{mcpServers}`. У Cline вопросов нет (сессионные MCP-серверы он игнорирует): вопрос — последнее
+  сообщение хода. Собственный `request_user_input` Codex
   тоже становится вопросом. Интерактивные UI-запросы OMP
   (`select/input/editor` → вопрос, `confirm` → разрешение) тоже доставляются.
 - **Разрешения.** Claude: `--permission-prompt-tool`; Codex: запросы `item/commandExecution|fileChange|
-  permissions/requestApproval` и `mcpServer/elicitation/request`; OMP: `confirm`. Всё это →
+  permissions/requestApproval` и `mcpServer/elicitation/request`; OMP: `confirm`; Cline и Hermes: ACP
+  `session/request_permission` (выбирается только `allow_once`/`reject_once`, никогда «always»). Всё это →
   `permission.required`; решение принимает только управляющий агент (`resolve_permission`).
   Политику прав (что вообще спрашивать) задаёт конфиг самого агента в проекте/`~/.codex`/`.claude`.
   Внимание: если в `~/.codex/config.toml` стоит `approvals_reviewer = "auto_review"`, Codex одобряет
@@ -149,7 +156,8 @@ agentmgr codex [аргументы codex]
   agentmgr `"codex_args": ["-c", "approvals_reviewer=\"user\""]`.
 - **Конец выполнения.** OMP: `prompt_result{status, sessionSettled:true}` (учитывает продолжения и
   подагентов). Claude: кадр `result`. Codex: `turn/completed`; сообщения в очереди (`send_message` во время хода)
-  запускают следующий ход того же выполнения, поэтому выполнение завершается один раз. `task.completed` — только по явному `report_task_complete`;
+  запускают следующий ход того же выполнения, поэтому выполнение завершается один раз. Cline и Hermes: ответ
+  на `session/prompt` со `stopReason`, очередь — как у Codex. `task.completed` — только по явному `report_task_complete`;
   иначе итог поручения `unknown`.
 - **Сбои.** supervisor видит выход процесса (`agent.crashed` + `run.failed`, exit code/signal);
   watchdog (отдельная горутина, только таймстемпы): `session.start_failed` по startup-deadline,
@@ -175,6 +183,9 @@ agentmgr codex [аргументы codex]
 - Codex: если процесс `codex app-server` убит `kill -9`, запущенная им в песочнице команда может
   доработать сама (она в своей сессии); штатное закрытие такого не оставляет.
 - Claude: `probe` не поддерживается (зависание определяется только по deadline фазы), `steer` — нет.
+- Cline и Hermes (ACP): `probe` и `steer` не поддерживаются; у Cline нет вопросов, `report_task_complete`
+  и учёта токенов; Hermes сам отказывает в разрешении через 60 с, а вопрос ждёт не дольше 300 с.
+  Подробности и проверенные версии — [docs/acp-workers.md](docs/acp-workers.md).
 - Удалённые хосты: только Linux с `systemd --user`. Новый хост подключается без рестарта менеджера,
   удалённый или изменённый — после рестарта.
 

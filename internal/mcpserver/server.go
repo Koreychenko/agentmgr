@@ -55,7 +55,7 @@ func New(c *manager.Client) *mcp.Server {
 
 func newServer(c *manager.Client, opts *mcp.ServerOptions) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "agentmgr", Version: Version}, opts)
-	mcp.AddTool(s, mcpschema.Tool[protocol.StartSessionRequest, protocol.StartSessionResponse]("start_session", "Start a background worker (agent_type omp|claude|codex) on a host (see list_hosts; local is this machine) in an absolute cwd with an initial task. Returns immediately with ids. Then end your turn: questions, permission requests, results and failures arrive automatically as new messages in this session, so do not sleep, wait or poll."+idemNote),
+	mcp.AddTool(s, mcpschema.Tool[protocol.StartSessionRequest, protocol.StartSessionResponse]("start_session", "Start a background worker (agent_type omp|claude|codex|cline|hermes) on a host (see list_hosts; local is this machine) in an absolute cwd with an initial task. Returns immediately with ids. Then end your turn: questions, permission requests, results and failures arrive automatically as new messages in this session, so do not sleep, wait or poll."+idemNote),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in protocol.StartSessionRequest) (*mcp.CallToolResult, protocol.StartSessionResponse, error) {
 			out, err := c.StartSession(ctx, in)
 			return nil, out, err

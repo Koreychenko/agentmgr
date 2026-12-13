@@ -70,6 +70,8 @@ type Config struct {
 	OMPBinary        string `json:"omp_binary"`
 	ClaudeBinary     string `json:"claude_binary"`
 	CodexBinary      string `json:"codex_binary"`
+	ClineBinary      string `json:"cline_binary"`
+	HermesBinary     string `json:"hermes_binary"`
 	// CodexArgs are extra `codex app-server` arguments, e.g. ["-c", "approvals_reviewer=\"user\""].
 	CodexArgs    []string        `json:"codex_args,omitempty"`
 	ResultInline int             `json:"result_inline"`
@@ -95,6 +97,8 @@ func Default() Config {
 		OMPBinary:        "omp",
 		ClaudeBinary:     "claude",
 		CodexBinary:      "codex",
+		ClineBinary:      "cline",
+		HermesBinary:     "hermes",
 		ResultInline:     16 << 10,
 		Hosts: map[string]Host{
 			"local": {Kind: "local"},

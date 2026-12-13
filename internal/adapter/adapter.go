@@ -1,5 +1,6 @@
 // Package adapter defines the contract between the host supervisor and a
-// concrete agent CLI (OMP, Claude Code, Codex), plus process helpers shared by them.
+// concrete agent CLI (OMP, Claude Code, Codex; Cline and Hermes through ACP),
+// plus process helpers shared by them.
 package adapter
 
 import (

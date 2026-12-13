@@ -22,6 +22,8 @@ const (
 	AgentOMP    AgentType = "omp"
 	AgentClaude AgentType = "claude"
 	AgentCodex  AgentType = "codex"
+	AgentCline  AgentType = "cline"
+	AgentHermes AgentType = "hermes"
 )
 
 // Health is the availability dimension of a worker session.
@@ -261,7 +263,7 @@ func CodeOf(err error) ErrorCode {
 
 type StartSessionRequest struct {
 	CommandID string    `json:"command_id" jsonschema:"unique idempotency key; reuse the same value when retrying"`
-	AgentType AgentType `json:"agent_type" jsonschema:"omp, claude or codex"`
+	AgentType AgentType `json:"agent_type" jsonschema:"omp, claude, codex, cline or hermes"`
 	Host      string    `json:"host" jsonschema:"host name as list_hosts shows it; local is this machine"`
 	Cwd       string    `json:"cwd" jsonschema:"absolute working directory on that host"`
 	Prompt    string    `json:"prompt" jsonschema:"initial task for the worker"`

@@ -156,11 +156,11 @@ func hostAdd(ctx context.Context, cfgPath string, args []string) error {
 
 // remoteChecks warns about what would make the supervisor less useful.
 func remoteChecks(ctx context.Context, target, name string) {
-	agents, _ := sshRun(ctx, target, `PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin"; for a in omp claude codex; do command -v $a >/dev/null 2>&1 && printf '%s ' $a; done`, "")
+	agents, _ := sshRun(ctx, target, `PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin"; for a in omp claude codex cline hermes; do command -v $a >/dev/null 2>&1 && printf '%s ' $a; done`, "")
 	if found := strings.Fields(agents); len(found) > 0 {
 		step("agents on the supervisor's PATH: %s", strings.Join(found, ", "))
 	} else {
-		warn("no omp, claude or codex on the supervisor's PATH on %s; install them, or set Environment=PATH with: ssh -t %s systemctl --user edit agentmgr-supervisor", name, target)
+		warn("no omp, claude, codex, cline or hermes on the supervisor's PATH on %s; install them, or set Environment=PATH with: ssh -t %s systemctl --user edit agentmgr-supervisor", name, target)
 	}
 	out, err := sshRun(ctx, target, `printf '%s %s' "$(id -un)" "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)"`, "")
 	if f := strings.Fields(out); err == nil && len(f) == 2 && f[1] == "no" {

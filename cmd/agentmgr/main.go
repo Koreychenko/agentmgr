@@ -24,7 +24,9 @@ import (
 
 	"github.com/koreychenko/agentmgr/internal/adapter"
 	"github.com/koreychenko/agentmgr/internal/adapter/claude"
+	"github.com/koreychenko/agentmgr/internal/adapter/cline"
 	"github.com/koreychenko/agentmgr/internal/adapter/codex"
+	"github.com/koreychenko/agentmgr/internal/adapter/hermes"
 	"github.com/koreychenko/agentmgr/internal/adapter/omp"
 	"github.com/koreychenko/agentmgr/internal/config"
 	"github.com/koreychenko/agentmgr/internal/manager"
@@ -110,8 +112,9 @@ func run(ctx context.Context, cmd string, args []string) error {
 	case "worker-tools":
 		session := fs.String("session", "", "worker session id")
 		socket := fs.String("socket", "", "supervisor socket")
+		noPerm := fs.Bool("no-permission-prompt", false, "omit permission_prompt (ACP agents ask permission over ACP)")
 		_ = fs.Parse(args)
-		return workertools.Run(ctx, *session, *socket)
+		return workertools.Run(ctx, *session, *socket, workertools.Options{NoPermissionPrompt: *noPerm})
 	case "omp":
 		// All arguments go to omp; agentmgr's own config comes from the default path.
 		cfg, err := config.Load(config.DefaultPath())
@@ -193,6 +196,8 @@ func newSupervisor(cfg config.Config, log *slog.Logger) (*supervisor.Supervisor,
 		protocol.AgentOMP:    omp.Starter(cfg.OMPBinary),
 		protocol.AgentClaude: claude.Starter(cfg.ClaudeBinary),
 		protocol.AgentCodex:  codex.Starter(cfg.CodexBinary, cfg.CodexArgs...),
+		protocol.AgentCline:  cline.Starter(cfg.ClineBinary),
+		protocol.AgentHermes: hermes.Starter(cfg.HermesBinary),
 	}
 	return supervisor.New(cfg, starters, self, log.With("component", "supervisor")), nil
 }

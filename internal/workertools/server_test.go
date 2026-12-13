@@ -11,9 +11,13 @@ import (
 )
 
 func connect(t *testing.T, call func(context.Context, link.WorkerRequest) (link.WorkerReply, error)) *mcp.ClientSession {
+	return connectWith(t, call, Options{})
+}
+
+func connectWith(t *testing.T, call func(context.Context, link.WorkerRequest) (link.WorkerReply, error), opts Options) *mcp.ClientSession {
 	t.Helper()
 	st, ct := mcp.NewInMemoryTransports()
-	if _, err := newServer(call).Connect(context.Background(), st, nil); err != nil {
+	if _, err := newServer(call, opts).Connect(context.Background(), st, nil); err != nil {
 		t.Fatal(err)
 	}
 	cs, err := mcp.NewClient(&mcp.Implementation{Name: "t"}, nil).Connect(context.Background(), ct, nil)
@@ -65,5 +69,22 @@ func TestPermissionPromptAcceptsObjectInputAndFormatsDecision(t *testing.T) {
 	_ = json.Unmarshal([]byte(callText(t, cs, "permission_prompt", args)), &d)
 	if d["behavior"] != "deny" || d["message"] != "no" {
 		t.Fatalf("deny decision = %v", d)
+	}
+}
+
+func TestNoPermissionPromptOmitsTool(t *testing.T) {
+	cs := connectWith(t, func(context.Context, link.WorkerRequest) (link.WorkerReply, error) {
+		return link.WorkerReply{}, nil
+	}, Options{NoPermissionPrompt: true})
+	res, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, tool := range res.Tools {
+		names = append(names, tool.Name)
+	}
+	if len(names) != 2 || names[0] == "permission_prompt" || names[1] == "permission_prompt" {
+		t.Fatalf("tools = %v, want ask_controller and report_task_complete only", names)
 	}
 }
