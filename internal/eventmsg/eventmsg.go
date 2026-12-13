@@ -77,6 +77,10 @@ func Describe(ev protocol.Event) string {
 			body += "\nInput: " + clip(str(p["input"]), 2000)
 		}
 		body += fmt.Sprintf("\nDecide with resolve_permission(permission_id=%q, allow=...) only within your existing authority; otherwise ask the user.", id)
+		if opts, ok := p["options"].([]any); ok && len(opts) > 0 {
+			body += "\nNative options: " + str(opts) +
+				"\nOmit option for one-time decisions. Only with explicit user consent to the exact update and destination, pass allow=true and option=<id>."
+		}
 	case protocol.EvTaskCompleted:
 		body = "Worker reports the delegated task complete: " + str(p["summary"])
 	case protocol.EvStreamGap:

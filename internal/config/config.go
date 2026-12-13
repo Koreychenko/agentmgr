@@ -64,14 +64,13 @@ type Timeouts struct {
 
 // Config is the whole configuration.
 type Config struct {
-	ManagerSocket    string `json:"manager_socket"`
-	SupervisorSocket string `json:"supervisor_socket"`
-	DBPath           string `json:"db_path"`
-	OMPBinary        string `json:"omp_binary"`
-	ClaudeBinary     string `json:"claude_binary"`
-	CodexBinary      string `json:"codex_binary"`
-	ClineBinary      string `json:"cline_binary"`
-	HermesBinary     string `json:"hermes_binary"`
+	ManagerSocket        string `json:"manager_socket"`
+	SupervisorSocket     string `json:"supervisor_socket"`
+	DBPath               string `json:"db_path"`
+	OMPBinary            string `json:"omp_binary"`
+	ClaudeBinary         string `json:"claude_binary"`
+	ClaudePermissionMode string `json:"claude_permission_mode,omitempty"`
+	CodexBinary          string `json:"codex_binary"`
 	// CodexArgs are extra `codex app-server` arguments, e.g. ["-c", "approvals_reviewer=\"user\""].
 	CodexArgs    []string        `json:"codex_args,omitempty"`
 	ResultInline int             `json:"result_inline"`
@@ -167,8 +166,13 @@ var hostName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 // digits, dots, dashes and underscores.
 func ValidHostName(name string) bool { return hostName.MatchString(name) }
 
-// Validate checks host definitions.
+// Validate checks worker settings and host definitions.
 func (c Config) Validate() error {
+	switch c.ClaudePermissionMode {
+	case "", "manual", "auto", "acceptEdits", "plan", "dontAsk":
+	default:
+		return fmt.Errorf("unsupported claude_permission_mode %q", c.ClaudePermissionMode)
+	}
 	for name, h := range c.Hosts {
 		if !ValidHostName(name) {
 			return fmt.Errorf("host %q: names use lowercase letters, digits, '.', '-' and '_'", name)

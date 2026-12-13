@@ -146,11 +146,18 @@ ACP `session/prompt`; Cline токены по ACP не сообщает). Суп
   сообщение хода. Собственный `request_user_input` Codex
   тоже становится вопросом. Интерактивные UI-запросы OMP
   (`select/input/editor` → вопрос, `confirm` → разрешение) тоже доставляются.
-- **Разрешения.** Claude: `--permission-prompt-tool`; Codex: запросы `item/commandExecution|fileChange|
-  permissions/requestApproval` и `mcpServer/elicitation/request`; OMP: `confirm`; Cline и Hermes: ACP
-  `session/request_permission` (выбирается только `allow_once`/`reject_once`, никогда «always»). Всё это →
+- **Разрешения.** Claude: штатный хук `PermissionRequest`; Codex: запросы `item/commandExecution|fileChange|
+  permissions/requestApproval` и `mcpServer/elicitation/request`; OMP: `confirm`. Всё это →
   `permission.required`; решение принимает только управляющий агент (`resolve_permission`).
   Политику прав (что вообще спрашивать) задаёт конфиг самого агента в проекте/`~/.codex`/`.claude`.
+  По умолчанию ответ разовый. Если Claude предложил `options`, после явного согласия пользователя
+  на конкретное изменение и место сохранения передайте `allow: true` и `option` с ID из этого запроса.
+  Claude сам применит выбранное правило. При отказе `option` недопустим.
+  Без `claude_permission_mode` используется режим `claude -p`, который может отличаться от терминала.
+  Чтобы выбрать тот же режим, укажите, например, `"claude_permission_mode": "auto"` в конфиге
+  на хосте воркера. Это включает штатную автоматическую оценку Claude для новых воркеров на этом хосте.
+  Также доступны `manual`, `acceptEdits`, `plan`, `dontAsk` (при поддержке установленным CLI).
+  Если хук отключён политикой Claude, запросы через него не поступают.
   Внимание: если в `~/.codex/config.toml` стоит `approvals_reviewer = "auto_review"`, Codex одобряет
   запросы своим ревьюером и они до управляющего не доходят; чтобы их получать, задайте в конфиге
   agentmgr `"codex_args": ["-c", "approvals_reviewer=\"user\""]`.

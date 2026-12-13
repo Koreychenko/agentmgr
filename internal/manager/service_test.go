@@ -22,15 +22,17 @@ import (
 )
 
 type fakeHost struct {
-	mu    sync.Mutex
-	calls []string
-	fail  error
+	mu     sync.Mutex
+	calls  []string
+	bodies []any
+	fail   error
 }
 
-func (f *fakeHost) Call(_ context.Context, op string, _, _ any) error {
+func (f *fakeHost) Call(_ context.Context, op string, in, _ any) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, op)
+	f.bodies = append(f.bodies, in)
 	return f.fail
 }
 
@@ -146,6 +148,62 @@ func TestQuestionAnsweredOnce(t *testing.T) {
 	}
 	if fh.count(link.OpAnswer) != 1 {
 		t.Fatalf("answer forwarded %d times", fh.count(link.OpAnswer))
+	}
+}
+
+func TestPermissionOptionValidatedBeforeResolving(t *testing.T) {
+	svc, fh := newTestService(t)
+	a := start(t, svc, "c1", "/w")
+	opts := []protocol.PermissionOption{
+		{ID: "s1", Update: json.RawMessage(`{"type":"addDirectories","directories":["/w"],"destination":"session"}`)},
+		{ID: "s2", Update: json.RawMessage(`{"type":"addRules","rules":[{"toolName":"WebFetch","ruleContent":"domain:example.com"}],"behavior":"allow","destination":"localSettings"}`)},
+	}
+	hostEvent(t, svc, a.SessionID, a.RunID, protocol.EvPermissionRequired, protocol.PermissionPayload{PermissionID: "perm_1", Action: "Bash", Options: opts})
+	v, _ := svc.GetSession(context.Background(), a.SessionID)
+	if len(v.OpenPermissions) != 1 || len(v.OpenPermissions[0].Options) != 2 || string(v.OpenPermissions[0].Options[1].Update) != string(opts[1].Update) {
+		t.Fatalf("native options not shown verbatim: %+v", v.OpenPermissions)
+	}
+	for _, bad := range []protocol.ResolvePermissionRequest{
+		{CommandID: "r1", PermissionID: "perm_1", Allow: true, Option: "s9"},      // not offered
+		{CommandID: "r2", PermissionID: "perm_1", Allow: false, Option: "s1"},     // deny is one-time
+		{CommandID: "r3", PermissionID: "perm_1", Allow: true, Option: "session"}, // no invented scopes
+	} {
+		if _, err := svc.ResolvePermission(context.Background(), bad); protocol.CodeOf(err) != protocol.ErrInvalidArgument {
+			t.Fatalf("%s: want invalid_argument, got %v", bad.CommandID, err)
+		}
+	}
+	if fh.count(link.OpPermission) != 0 {
+		t.Fatal("an invalid decision was forwarded")
+	}
+	// The request is still open: a corrected decision goes through, once.
+	if _, err := svc.ResolvePermission(context.Background(), protocol.ResolvePermissionRequest{CommandID: "r4", PermissionID: "perm_1", Allow: true, Option: "s2"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ResolvePermission(context.Background(), protocol.ResolvePermissionRequest{CommandID: "r5", PermissionID: "perm_1", Allow: true}); protocol.CodeOf(err) != protocol.ErrPermissionClosed {
+		t.Fatalf("want permission_closed, got %v", err)
+	}
+	if fh.count(link.OpPermission) != 1 {
+		t.Fatalf("decision forwarded %d times", fh.count(link.OpPermission))
+	}
+	in := fh.bodies[len(fh.bodies)-1].(link.PermissionInput)
+	if !in.Allow || in.Option != "s2" || in.PermissionID != "perm_1" {
+		t.Fatalf("forwarded %+v", in)
+	}
+}
+
+func TestPermissionWithoutOptionsIsOneTimeOnly(t *testing.T) {
+	svc, fh := newTestService(t)
+	a := start(t, svc, "c1", "/w")
+	hostEvent(t, svc, a.SessionID, a.RunID, protocol.EvPermissionRequired, protocol.PermissionPayload{PermissionID: "perm_1", Action: "Bash"})
+	if _, err := svc.ResolvePermission(context.Background(), protocol.ResolvePermissionRequest{CommandID: "r1", PermissionID: "perm_1", Allow: true, Option: "s1"}); protocol.CodeOf(err) != protocol.ErrInvalidArgument {
+		t.Fatalf("want invalid_argument, got %v", err)
+	}
+	if _, err := svc.ResolvePermission(context.Background(), protocol.ResolvePermissionRequest{CommandID: "r2", PermissionID: "perm_1", Allow: false, Message: "no"}); err != nil {
+		t.Fatal(err)
+	}
+	in := fh.bodies[len(fh.bodies)-1].(link.PermissionInput)
+	if in.Allow || in.Option != "" || in.Message != "no" {
+		t.Fatalf("forwarded %+v", in)
 	}
 }
 

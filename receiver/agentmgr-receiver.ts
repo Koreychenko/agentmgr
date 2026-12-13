@@ -85,6 +85,10 @@ export function describe(ev: Event): string {
       body = `Permission ${str(p.permission_id)} requested for: ${str(p.action)}` +
         (p.input ? `\nInput: ${str(p.input).slice(0, 2000)}` : "") +
         `\nDecide with resolve_permission(permission_id="${str(p.permission_id)}", allow=...) only within your existing authority; otherwise ask the user.`;
+      if (Array.isArray(p.options) && p.options.length) {
+        body += `\nNative options: ${str(p.options)}` +
+          "\nOmit option for one-time decisions. Only with explicit user consent to the exact update and destination, pass allow=true and option=<id>.";
+      }
       break;
     case "task.completed":
       body = `Worker reports the delegated task complete: ${str(p.summary)}`;

@@ -112,9 +112,12 @@ func run(ctx context.Context, cmd string, args []string) error {
 	case "worker-tools":
 		session := fs.String("session", "", "worker session id")
 		socket := fs.String("socket", "", "supervisor socket")
-		noPerm := fs.Bool("no-permission-prompt", false, "omit permission_prompt (ACP agents ask permission over ACP)")
+		hook := fs.Bool("permission-hook", false, "handle one Claude Code PermissionRequest hook call (stdin/stdout) instead of serving MCP")
 		_ = fs.Parse(args)
-		return workertools.Run(ctx, *session, *socket, workertools.Options{NoPermissionPrompt: *noPerm})
+		if *hook {
+			return workertools.RunPermissionHook(ctx, *session, *socket, os.Stdin, os.Stdout)
+		}
+		return workertools.Run(ctx, *session, *socket)
 	case "omp":
 		// All arguments go to omp; agentmgr's own config comes from the default path.
 		cfg, err := config.Load(config.DefaultPath())
@@ -194,7 +197,7 @@ func newSupervisor(cfg config.Config, log *slog.Logger) (*supervisor.Supervisor,
 	}
 	starters := map[protocol.AgentType]adapter.Starter{
 		protocol.AgentOMP:    omp.Starter(cfg.OMPBinary),
-		protocol.AgentClaude: claude.Starter(cfg.ClaudeBinary),
+		protocol.AgentClaude: claude.Starter(cfg.ClaudeBinary, cfg.ClaudePermissionMode),
 		protocol.AgentCodex:  codex.Starter(cfg.CodexBinary, cfg.CodexArgs...),
 		protocol.AgentCline:  cline.Starter(cfg.ClineBinary),
 		protocol.AgentHermes: hermes.Starter(cfg.HermesBinary),

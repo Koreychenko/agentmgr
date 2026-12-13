@@ -40,18 +40,25 @@ type Reply struct {
 	Allow   bool
 	Message string
 	Cancel  bool
+	// Option is the chosen entry of the event's PermissionOptions for an
+	// allow; nil for a one-time decision.
+	Option *protocol.PermissionOption
 }
 
 // Event is a normalized observation from a worker.
 type Event struct {
-	Kind            Kind
-	NativeID        string // agent-side request id (questions/permissions)
-	Text            string
-	Options         []string
-	Action          string
-	Input           json.RawMessage
-	NativeSessionID string
-	Usage           *protocol.Usage
+	Kind     Kind
+	NativeID string // agent-side request id (questions/permissions)
+	Text     string
+	Options  []string
+	Action   string
+	Input    json.RawMessage
+	// PermissionOptions are the agent's native suggestions for remembering
+	// an allow, offered besides a one-time decision. Empty for adapters that
+	// only take one-time decisions.
+	PermissionOptions []protocol.PermissionOption
+	NativeSessionID   string
+	Usage             *protocol.Usage
 	// Respond delivers the controller's decision for Question/Permission events.
 	Respond func(Reply) error
 }

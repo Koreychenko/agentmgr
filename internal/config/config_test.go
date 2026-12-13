@@ -35,6 +35,16 @@ func TestSSHHostDefaults(t *testing.T) {
 	}
 }
 
+func TestClaudePermissionMode(t *testing.T) {
+	c := Default()
+	for _, mode := range []string{"auto", "manual", "bypassPermissions", "unknown"} {
+		c.ClaudePermissionMode = mode
+		if (c.Validate() == nil) != (mode == "auto" || mode == "manual") {
+			t.Errorf("unexpected validation for %q", mode)
+		}
+	}
+}
+
 func TestValidateRejectsBadNames(t *testing.T) {
 	for _, in := range []string{`{"hosts":{"Dev Box":{"kind":"ssh"}}}`, `{"hosts":{"other":{"kind":"local"}}}`} {
 		p := filepath.Join(t.TempDir(), "c.json")

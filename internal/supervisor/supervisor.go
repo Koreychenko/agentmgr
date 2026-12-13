@@ -50,6 +50,7 @@ func New(cfg config.Config, starters map[protocol.AgentType]adapter.Starter, sel
 type pendingReq struct {
 	kind     string // question | permission
 	nativeID string
+	options  []protocol.PermissionOption // native permission options offered
 	respond  func(adapter.Reply) error
 }
 
@@ -169,13 +170,13 @@ func (s *Supervisor) Handle(ctx context.Context, op string, body json.RawMessage
 		if err := json.Unmarshal(body, &in); err != nil {
 			return nil, err
 		}
-		return nil, s.resolve(in.SessionID, in.QuestionID, adapter.Reply{Text: in.Answer})
+		return nil, s.resolve(in.SessionID, in.QuestionID, adapter.Reply{Text: in.Answer}, "")
 	case link.OpPermission:
 		var in link.PermissionInput
 		if err := json.Unmarshal(body, &in); err != nil {
 			return nil, err
 		}
-		return nil, s.resolve(in.SessionID, in.PermissionID, adapter.Reply{Allow: in.Allow, Message: in.Message})
+		return nil, s.resolvePermission(in)
 	case link.OpInterrupt:
 		var in link.SessionRef
 		if err := json.Unmarshal(body, &in); err != nil {
@@ -308,7 +309,13 @@ func (s *Supervisor) send(ctx context.Context, in link.SendInput) error {
 	return nil
 }
 
-func (s *Supervisor) resolve(sessionID, id string, r adapter.Reply) error {
+// resolvePermission forwards a permission decision; a chosen option must be
+// one the worker offered for this request.
+func (s *Supervisor) resolvePermission(in link.PermissionInput) error {
+	return s.resolve(in.SessionID, in.PermissionID, adapter.Reply{Allow: in.Allow, Message: in.Message}, in.Option)
+}
+
+func (s *Supervisor) resolve(sessionID, id string, r adapter.Reply, option string) error {
 	ws, err := s.worker(sessionID)
 	if err != nil {
 		return err
@@ -318,6 +325,14 @@ func (s *Supervisor) resolve(sessionID, id string, r adapter.Reply) error {
 	if p == nil {
 		ws.mu.Unlock()
 		return protocol.Errorf(protocol.ErrQuestionClosed, "request %s is not open on the worker", id)
+	}
+	if p.kind == "permission" {
+		opt, err := protocol.CheckPermissionOption(p.options, r.Allow, option)
+		if err != nil {
+			ws.mu.Unlock()
+			return err
+		}
+		r.Option = opt
 	}
 	delete(ws.pending, id)
 	if !ws.waiting() && (ws.run == protocol.RunWaitingInput || ws.run == protocol.RunWaitingPermission) {
@@ -380,13 +395,17 @@ func (s *Supervisor) addPending(ws *wstate, kind string, ev adapter.Event) strin
 	}
 	id := protocol.NewID(prefix)
 	ws.mu.Lock()
-	ws.pending[id] = &pendingReq{kind: kind, nativeID: ev.NativeID, respond: ev.Respond}
+	pr := &pendingReq{kind: kind, nativeID: ev.NativeID, respond: ev.Respond}
+	if kind == "permission" {
+		pr.options = ev.PermissionOptions
+	}
+	ws.pending[id] = pr
 	ws.run = state
 	runID := ws.runID
 	ws.mu.Unlock()
 	var payload any = protocol.QuestionPayload{QuestionID: id, Text: ev.Text, Options: ev.Options}
 	if kind == "permission" {
-		payload = protocol.PermissionPayload{PermissionID: id, Action: ev.Action, Input: ev.Input}
+		payload = protocol.PermissionPayload{PermissionID: id, Action: ev.Action, Input: ev.Input, Options: ev.PermissionOptions}
 	}
 	s.emit(ws.sessionID, runID, ws.generation, typ, "worker_request", payload)
 	return id
@@ -626,21 +645,43 @@ func (s *Supervisor) workerRequest(ctx context.Context, in link.WorkerRequest) (
 	default:
 		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "unknown kind %q", in.Kind)
 	}
+	var opts []protocol.PermissionOption
+	if in.Kind == "permission" {
+		opts = numberOptions(in.PermissionOptions)
+	}
 	replyCh := make(chan adapter.Reply, 1)
 	nativeID := protocol.NewID("wt")
-	id := s.addPending(ws, in.Kind, adapter.Event{NativeID: nativeID, Text: in.Text, Options: in.Options,
-		Action: in.Action, Input: in.Input, Respond: func(r adapter.Reply) error { replyCh <- r; return nil }})
+	s.addPending(ws, in.Kind, adapter.Event{NativeID: nativeID, Text: in.Text, Options: in.Options,
+		Action: in.Action, Input: in.Input, PermissionOptions: opts,
+		Respond: func(r adapter.Reply) error { replyCh <- r; return nil }})
 	select {
 	case r := <-replyCh:
 		if r.Cancel {
 			return nil, protocol.Errorf(protocol.ErrQuestionClosed, "request closed without an answer")
 		}
-		return link.WorkerReply{Text: r.Text, Allow: r.Allow, Message: r.Message}, nil
+		out := link.WorkerReply{Text: r.Text, Allow: r.Allow, Message: r.Message}
+		if r.Allow && r.Option != nil {
+			out.UpdatedPermissions = json.RawMessage("[" + string(r.Option.Update) + "]")
+		}
+		return out, nil
 	case <-ctx.Done():
 		s.cancelPending(ws, nativeID)
-		_ = id
 		return nil, ctx.Err()
 	}
+}
+
+// numberOptions keeps the native permission options whose update is a JSON
+// object, unchanged, and gives them stable ids s1, s2, … in their order.
+func numberOptions(in []protocol.PermissionOption) []protocol.PermissionOption {
+	var out []protocol.PermissionOption
+	for _, o := range in {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(o.Update, &obj) != nil || obj == nil {
+			continue
+		}
+		out = append(out, protocol.PermissionOption{ID: fmt.Sprintf("s%d", len(out)+1), Update: o.Update})
+	}
+	return out
 }
 
 func exitText(st adapter.ExitStatus) string {

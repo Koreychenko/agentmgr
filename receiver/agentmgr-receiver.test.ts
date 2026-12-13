@@ -17,6 +17,15 @@ function ev(seq: number, type = "run.completed", payload: object = { result: "do
   return { schema_version: 1, event_id: `evt_${seq}`, sequence: seq, session_id: "ses_1", run_id: "run_1", type, observed_at: "", payload };
 }
 
+test("permission messages expose only offered updates and their destinations", () => {
+  const update = { type: "setMode", mode: "acceptEdits", destination: "session" };
+  const msg = describeEvent(ev(1, "permission.required", { options: [{ id: "s1", update }] }) as any);
+  expect(msg).toContain('"s1"');
+  expect(msg).toContain(JSON.stringify(update));
+  expect(msg).toContain("explicit user consent");
+  expect(describeEvent(ev(2, "permission.required", {}) as any)).not.toContain("Native options");
+});
+
 function harness(streams: Array<() => Response | Promise<Response>>) {
   const branch: Array<Record<string, unknown>> = [];
   const sent: Array<{ msg: any; opts: any }> = [];
