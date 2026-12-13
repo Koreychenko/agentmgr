@@ -70,6 +70,8 @@ type Config struct {
 	OMPBinary            string `json:"omp_binary"`
 	ClaudeBinary         string `json:"claude_binary"`
 	ClaudePermissionMode string `json:"claude_permission_mode,omitempty"`
+	ClineBinary          string `json:"cline_binary"`
+	HermesBinary         string `json:"hermes_binary"`
 	CodexBinary          string `json:"codex_binary"`
 	// CodexArgs are extra `codex app-server` arguments, e.g. ["-c", "approvals_reviewer=\"user\""].
 	CodexArgs    []string        `json:"codex_args,omitempty"`

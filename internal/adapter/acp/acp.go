@@ -205,7 +205,7 @@ func (w *worker) mcpServers(spec adapter.StartSpec) []map[string]any {
 	return []map[string]any{{
 		"name":    MCPServerName,
 		"command": spec.SelfBinary,
-		"args":    []string{"worker-tools", "--session", spec.SessionID, "--socket", spec.SupervisorSocket, "--no-permission-prompt"},
+		"args":    []string{"worker-tools", "--session", spec.SessionID, "--socket", spec.SupervisorSocket},
 		"env":     []any{},
 	}}
 }

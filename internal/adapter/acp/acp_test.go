@@ -137,7 +137,7 @@ func TestHandshakeAttachesWorkerToolsAndInstructions(t *testing.T) {
 	s := servers[0].(map[string]any)
 	args, _ := json.Marshal(s["args"])
 	if s["name"] != MCPServerName || s["command"] != "/opt/agentmgr" ||
-		string(args) != `["worker-tools","--session","s1","--socket","/run/sup.sock","--no-permission-prompt"]` {
+		string(args) != `["worker-tools","--session","s1","--socket","/run/sup.sock"]` {
 		t.Fatalf("worker-tools server = %v", s)
 	}
 	text := promptText(h.sent("session/prompt")[0])

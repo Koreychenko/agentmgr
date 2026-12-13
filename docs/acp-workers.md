@@ -57,7 +57,7 @@ Hermes Agent (`https://hermes-agent.nousresearch.com/docs/` перенаправ
    инструменты сам и спрашивает согласие через `session/request_permission`. Встречные `fs/*`, `terminal/*`
    и любые другие запросы агента получают ошибку `-32601`. Версия протокола, отличная от 1, — ошибка запуска.
 2. `session/new{cwd, mcpServers}`. Для Hermes в `mcpServers` передаётся
-   `agentmgr worker-tools --session … --socket … --no-permission-prompt` (только `ask_controller` и
+   `agentmgr worker-tools --session … --socket …` (только `ask_controller` и
    `report_task_complete`). Если агент сообщает булеву опцию `auto_approve = true` (так её называет Cline),
    agentmgr выключает её для сессии `session/set_config_option`; не получилось — запуск не удался.
    `auth_required` (`-32000`) превращается в ошибку запуска с подсказкой, как залогиниться.

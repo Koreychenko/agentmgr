@@ -147,7 +147,8 @@ ACP `session/prompt`; Cline токены по ACP не сообщает). Суп
   тоже становится вопросом. Интерактивные UI-запросы OMP
   (`select/input/editor` → вопрос, `confirm` → разрешение) тоже доставляются.
 - **Разрешения.** Claude: штатный хук `PermissionRequest`; Codex: запросы `item/commandExecution|fileChange|
-  permissions/requestApproval` и `mcpServer/elicitation/request`; OMP: `confirm`. Всё это →
+  permissions/requestApproval` и `mcpServer/elicitation/request`; OMP: `confirm`; Cline и Hermes: ACP
+  `session/request_permission` (выбирается только `allow_once`/`reject_once`, никогда «always»). Всё это →
   `permission.required`; решение принимает только управляющий агент (`resolve_permission`).
   Политику прав (что вообще спрашивать) задаёт конфиг самого агента в проекте/`~/.codex`/`.claude`.
   По умолчанию ответ разовый. Если Claude предложил `options`, после явного согласия пользователя
