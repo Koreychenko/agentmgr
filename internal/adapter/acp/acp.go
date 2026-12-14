@@ -21,11 +21,17 @@ const (
 	callTimeout     = 60 * time.Second
 	progressEvery   = time.Second
 
-	codeAuthRequired   = -32000
-	codeMethodNotFound = -32601
+	codeAuthRequired     = -32000
+	codeMethodNotFound   = -32601
+	codeRequestCancelled = -32800
 
 	// MCPServerName is the name under which worker-tools is passed to the agent.
 	MCPServerName = "agentmgr"
+
+	// OpenCode's extension for subagent (child session) activity.
+	childUpdatesMeta   = "opencode/child-session-updates"
+	childUpdateMethod  = "opencode/session/child_update"
+	backgroundJoinText = "[agentmgr] Your background subagents have finished. Continue with their results and end with your final answer for this task."
 )
 
 const instructionsWithTools = "You run as a background worker supervised by a controlling agent. " +
@@ -55,10 +61,21 @@ type rpcError struct {
 func (e *rpcError) Error() string {
 	msg := e.Message
 	var d struct {
-		Details string `json:"details"`
+		Details   string `json:"details"`
+		ErrorName string `json:"errorName"`
+		Status    *int   `json:"status"`
 	}
-	if json.Unmarshal(e.Data, &d) == nil && d.Details != "" {
-		msg += ": " + d.Details
+	if json.Unmarshal(e.Data, &d) == nil {
+		if d.Details != "" {
+			msg += ": " + d.Details
+		}
+		if d.ErrorName != "" {
+			msg += " [" + d.ErrorName
+			if d.Status != nil {
+				msg += fmt.Sprintf(", HTTP %d", *d.Status)
+			}
+			msg += "]"
+		}
 	}
 	return fmt.Sprintf("%s (code %d)", msg, e.Code)
 }
@@ -78,11 +95,12 @@ type permReq struct {
 }
 
 type worker struct {
-	prof  Profile
-	proc  *adapter.Proc
-	em    *adapter.Emitter
-	usage adapter.UsageTracker
-	tools bool // worker-tools are attached
+	prof     Profile
+	proc     *adapter.Proc
+	em       *adapter.Emitter
+	usage    adapter.UsageTracker
+	tools    bool // worker-tools are attached
+	steering bool // the agent accepts _session/steering (OpenCode's extension)
 
 	// sendMu orders writing a session/prompt against Interrupt, so a cancel
 	// never reaches the agent between two turns of one run and gets lost.
@@ -100,9 +118,14 @@ type worker struct {
 	cur          strings.Builder // agent message text since the last tool call
 	lastMsg      string          // the last non-empty message before a tool call
 	afterTool    bool            // a tool call ended the current message
+	msgID        string          // ACP messageId of the current agent message, if the agent sends one
 	output       bool            // the current turn produced text or tool calls
+	denied       bool            // the controller denied a permission in the current turn
+	children     map[string]bool // background child sessions still running (Profile.ChildSessions)
+	awaiting     bool            // the turn ended, the run waits for background children
 	active       map[string]bool // tool calls in progress
 	perms        map[string]*permReq
+	elicits      map[string]*elicitation // open elicitation/create requests by JSON-RPC id
 	lastProgress time.Time
 }
 
@@ -129,7 +152,7 @@ func startWorker(ctx context.Context, binary string, prof Profile, spec adapter.
 		return nil, fmt.Errorf("start %s: %w", name, err)
 	}
 	w := &worker{prof: prof, proc: p, em: adapter.NewEmitter(), pending: map[string]func(rpcMessage){},
-		active: map[string]bool{}, perms: map[string]*permReq{}}
+		active: map[string]bool{}, perms: map[string]*permReq{}, elicits: map[string]*elicitation{}, children: map[string]bool{}}
 	w.tools = prof.WorkerTools && spec.SelfBinary != "" && spec.SupervisorSocket != ""
 	go w.read()
 
@@ -137,49 +160,83 @@ func startWorker(ctx context.Context, binary string, prof Profile, spec adapter.
 		w.Kill(syscall.SIGKILL)
 		return nil, fmt.Errorf("%s %s: %w", name, step, err)
 	}
+	caps := map[string]any{
+		"fs":       map[string]any{"readTextFile": false, "writeTextFile": false},
+		"terminal": false,
+	}
+	if prof.Elicitation {
+		caps["elicitation"] = map[string]any{"form": map[string]any{}}
+	}
+	if prof.ChildSessions {
+		caps["_meta"] = map[string]any{childUpdatesMeta: true}
+	}
 	res, err := w.call(ctx, "initialize", map[string]any{
-		"protocolVersion": protocolVersion,
-		"clientCapabilities": map[string]any{
-			"fs":       map[string]any{"readTextFile": false, "writeTextFile": false},
-			"terminal": false,
-		},
-		"clientInfo": map[string]any{"name": "agentmgr", "version": "1"},
+		"protocolVersion":    protocolVersion,
+		"clientCapabilities": caps,
+		"clientInfo":         map[string]any{"name": "agentmgr", "version": "1"},
 	})
 	if err != nil {
 		return fail("initialize", err)
 	}
 	var ini struct {
-		ProtocolVersion int `json:"protocolVersion"`
+		ProtocolVersion   int `json:"protocolVersion"`
+		AgentCapabilities struct {
+			SessionCapabilities struct {
+				Resume json.RawMessage `json:"resume"`
+			} `json:"sessionCapabilities"`
+		} `json:"agentCapabilities"`
+		Meta struct {
+			Steering struct {
+				Supported bool `json:"supported"`
+			} `json:"steering"`
+		} `json:"_meta"`
 	}
 	if err := json.Unmarshal(res, &ini); err != nil || ini.ProtocolVersion != protocolVersion {
 		return fail("initialize", fmt.Errorf("unsupported ACP protocol version in %s", res))
 	}
+	w.steering = prof.Steering && ini.Meta.Steering.Supported
 
-	res, err = w.call(ctx, "session/new", map[string]any{"cwd": spec.Cwd, "mcpServers": w.mcpServers(spec)})
+	method, params := "session/new", map[string]any{"cwd": spec.Cwd, "mcpServers": w.mcpServers(spec)}
+	if spec.ResumeSessionID != "" {
+		// The exact native session, never a list or a picker; session/resume
+		// reattaches it without replaying the history to the client.
+		if !prof.Resume {
+			return fail("resume", fmt.Errorf("resuming a native session is not supported"))
+		}
+		if r := ini.AgentCapabilities.SessionCapabilities.Resume; len(r) == 0 || string(r) == "null" {
+			return fail("resume", fmt.Errorf("the agent does not offer session/resume"))
+		}
+		method = "session/resume"
+		params["sessionId"] = spec.ResumeSessionID
+	}
+	res, err = w.call(ctx, method, params)
 	if err != nil {
 		if re, ok := err.(*callError); ok && re.rpc != nil && re.rpc.Code == codeAuthRequired && prof.AuthHint != "" {
 			err = fmt.Errorf("%w; %s", err, prof.AuthHint)
 		}
-		return fail("session/new", err)
+		return fail(method, err)
 	}
 	var sn struct {
 		SessionID string `json:"sessionId"`
 		Models    struct {
 			Current string `json:"currentModelId"`
 		} `json:"models"`
-		ConfigOptions []struct {
-			ID           string          `json:"id"`
-			Type         string          `json:"type"`
-			CurrentValue json.RawMessage `json:"currentValue"`
-		} `json:"configOptions"`
+		ConfigOptions []configOption `json:"configOptions"`
 	}
-	if err := json.Unmarshal(res, &sn); err != nil || sn.SessionID == "" {
-		return fail("session/new", fmt.Errorf("no sessionId in %s", res))
+	if err := json.Unmarshal(res, &sn); err != nil {
+		return fail(method, fmt.Errorf("unexpected response %s", res))
 	}
+	if spec.ResumeSessionID != "" {
+		sn.SessionID = spec.ResumeSessionID // session/resume answers without an id
+	}
+	if sn.SessionID == "" {
+		return fail(method, fmt.Errorf("no sessionId in %s", res))
+	}
+	model := firstNonEmpty(sn.Models.Current, modelOption(sn.ConfigOptions))
 	w.mu.Lock()
-	w.sessionID, w.model = sn.SessionID, sn.Models.Current
+	w.sessionID, w.model = sn.SessionID, model
 	w.mu.Unlock()
-	w.usage.SetModel(sn.Models.Current)
+	w.usage.SetModel(model)
 	// Never run with the agent's own blanket auto-approval: permissions belong
 	// to the controller. (Cline exposes it as the boolean option auto_approve.)
 	for _, o := range sn.ConfigOptions {
@@ -196,6 +253,27 @@ func startWorker(ctx context.Context, binary string, prof Profile, spec adapter.
 		return fail("session/prompt", err)
 	}
 	return w, nil
+}
+
+// configOption is an entry of ACP session config options.
+type configOption struct {
+	ID           string          `json:"id"`
+	Category     string          `json:"category"`
+	Type         string          `json:"type"`
+	CurrentValue json.RawMessage `json:"currentValue"`
+}
+
+// modelOption is the current value of the model selector among opts, if any.
+func modelOption(opts []configOption) string {
+	for _, o := range opts {
+		if o.ID == "model" || o.Category == "model" {
+			var v string
+			if json.Unmarshal(o.CurrentValue, &v) == nil {
+				return v
+			}
+		}
+	}
+	return ""
 }
 
 func (w *worker) mcpServers(spec adapter.StartSpec) []map[string]any {
@@ -231,29 +309,50 @@ func (w *worker) Capabilities() map[string]protocol.Capability {
 		return protocol.CapUnsupported
 	}
 	return map[string]protocol.Capability{
-		"questions":       c(w.tools),
+		"questions":       c(w.tools || w.prof.Elicitation),
 		"permissions":     protocol.CapSupported,
 		"interrupt":       protocol.CapSupported,
 		"probe":           protocol.CapUnsupported,
-		"steer":           protocol.CapUnsupported, // ACP has no way to add input to a running turn
+		"steer":           c(w.steering), // plain ACP cannot add input to a running turn
 		"task_completion": c(w.tools),
-		"usage":           c(w.prof.UsageCumulative),
+		"usage":           c(w.prof.UsageCumulative || w.prof.UsagePerTurn),
 	}
 }
 
 // Send starts a turn when idle. While a turn runs, follow-ups wait in a queue
 // and start one turn together after it ends, so the run completes once; a
 // follow-up sent after Interrupt starts that turn instead of being dropped.
-// ACP cannot add input to a running turn, so steer is refused.
-func (w *worker) Send(_ context.Context, text string, d protocol.DeliveryPolicy) error {
+// Plain ACP cannot add input to a running turn, so steer is refused unless
+// the agent offers the _session/steering extension.
+func (w *worker) Send(ctx context.Context, text string, d protocol.DeliveryPolicy) error {
 	w.sendMu.Lock()
 	defer w.sendMu.Unlock()
 	w.mu.Lock()
-	if w.busy {
-		if d == protocol.DeliverSteer {
+	if w.busy && d == protocol.DeliverSteer {
+		if !w.steering {
 			w.mu.Unlock()
 			return protocol.Errorf(protocol.ErrCapabilityUnsupported, "%s cannot steer a running turn over ACP", w.prof.Name)
 		}
+		if w.interrupting || w.awaiting {
+			// The turn is being cancelled: like a queued message, the text
+			// starts the next turn instead.
+			w.queue = append(w.queue, text)
+			w.mu.Unlock()
+			return nil
+		}
+		sid := w.sessionID
+		w.mu.Unlock()
+		injected, err := w.steer(ctx, sid, text)
+		if err != nil {
+			return err
+		}
+		if injected {
+			return nil
+		}
+		// The turn ended meanwhile: the text starts or follows the next turn.
+		w.mu.Lock()
+	}
+	if w.busy {
 		w.queue = append(w.queue, text)
 		w.mu.Unlock()
 		return nil
@@ -272,11 +371,72 @@ func (w *worker) Send(_ context.Context, text string, d protocol.DeliveryPolicy)
 	return w.writePrompt(text)
 }
 
+// childUpdate tracks OpenCode's background child sessions. When the last one
+// finishes while the run waits for them, one more turn joins the parent's own
+// continuation, so its output and its end are observed like any turn.
+func (w *worker) childUpdate(params json.RawMessage) {
+	var p struct {
+		RootSessionID  string `json:"rootSessionId"`
+		ChildSessionID string `json:"childSessionId"`
+		Type           string `json:"type"`
+		Status         string `json:"status"`
+	}
+	if json.Unmarshal(params, &p) != nil || p.Type != "status" || p.ChildSessionID == "" {
+		w.progress(false)
+		return
+	}
+	w.mu.Lock()
+	if p.RootSessionID != w.sessionID {
+		w.mu.Unlock()
+		return
+	}
+	switch p.Status {
+	case "created", "running":
+		w.children[p.ChildSessionID] = true
+	default: // completed, failed, interrupted
+		delete(w.children, p.ChildSessionID)
+	}
+	join := w.awaiting && len(w.children) == 0
+	var text string
+	if join {
+		w.awaiting = false
+		text = strings.Join(append([]string{backgroundJoinText}, w.queue...), "\n\n")
+		w.queue = nil
+	}
+	w.mu.Unlock()
+	w.progress(true)
+	if join {
+		go w.continueRun(text)
+	}
+}
+
+// steer adds text to the running turn with OpenCode's _session/steering
+// extension; injected is false when the agent has no running turn any more.
+func (w *worker) steer(ctx context.Context, sid, text string) (injected bool, err error) {
+	res, err := w.call(ctx, "_session/steering", map[string]any{"sessionId": sid, "prompt": textBlocks(text)})
+	if err != nil {
+		return false, err
+	}
+	var r struct {
+		Outcome string `json:"outcome"`
+	}
+	_ = json.Unmarshal(res, &r)
+	switch r.Outcome {
+	case "injected":
+		return true, nil
+	case "promptRequired":
+		return false, nil
+	}
+	return false, fmt.Errorf("_session/steering: unexpected outcome in %s", res)
+}
+
 func (w *worker) resetTurnLocked() {
 	w.cur.Reset()
 	w.lastMsg = ""
 	w.afterTool = false
+	w.msgID = ""
 	w.output = false
+	w.denied = false
 	w.active = map[string]bool{}
 }
 
@@ -341,11 +501,26 @@ func (w *worker) Interrupt(context.Context) error {
 		w.mu.Unlock()
 		return nil
 	}
+	if w.awaiting {
+		// No turn is outstanding: the run ends here. OpenCode offers no ACP
+		// request that stops background subagents short of closing the worker.
+		w.awaiting, w.busy = false, false
+		w.queue = nil
+		perms, elicits := w.perms, w.elicits
+		w.perms, w.elicits = map[string]*permReq{}, map[string]*elicitation{}
+		w.mu.Unlock()
+		w.closePerms(perms)
+		w.closeElicits(elicits)
+		w.em.Emit(adapter.Event{Kind: adapter.RunCancelled, Text: "interrupted while background subagents were still running; they may continue until the worker is closed"})
+		return nil
+	}
 	w.interrupting = true
 	w.queue = nil
 	sid := w.sessionID
 	perms := w.perms
 	w.perms = map[string]*permReq{}
+	elicits := w.elicits
+	w.elicits = map[string]*elicitation{}
 	w.mu.Unlock()
 	// The controller learns first that the requests are gone; then the agent
 	// gets session/cancel and, as the protocol requires, the cancelled
@@ -360,6 +535,7 @@ func (w *worker) Interrupt(context.Context) error {
 	for id := range perms {
 		_ = w.replyCancelled(json.RawMessage(id))
 	}
+	w.closeElicits(elicits)
 	return err
 }
 
@@ -497,6 +673,14 @@ type toolCall struct {
 }
 
 func (w *worker) notification(m rpcMessage) {
+	if m.Method == "$/cancel_request" {
+		w.cancelRequest(m.Params)
+		return
+	}
+	if m.Method == childUpdateMethod && w.prof.ChildSessions {
+		w.childUpdate(m.Params)
+		return
+	}
 	if m.Method != "session/update" {
 		w.progress(false)
 		return
@@ -510,6 +694,8 @@ func (w *worker) notification(m rpcMessage) {
 				Text string `json:"text"`
 			} `json:"content"`
 			toolCall
+			MessageID     string         `json:"messageId"`
+			ConfigOptions []configOption `json:"configOptions"`
 		} `json:"update"`
 	}
 	if json.Unmarshal(m.Params, &p) != nil {
@@ -525,6 +711,13 @@ func (w *worker) notification(m rpcMessage) {
 	switch u.SessionUpdate {
 	case "agent_message_chunk":
 		if u.Content.Type == "text" && w.busy {
+			if u.MessageID != "" && u.MessageID != w.msgID {
+				// Another agent message: the result is the latest one.
+				if w.msgID != "" && strings.TrimSpace(w.cur.String()) != "" {
+					w.afterTool = true
+				}
+				w.msgID = u.MessageID
+			}
 			if w.afterTool && strings.TrimSpace(u.Content.Text) != "" {
 				// A new message after tool calls: keep only the latest one.
 				if s := strings.TrimSpace(w.cur.String()); s != "" {
@@ -537,6 +730,11 @@ func (w *worker) notification(m rpcMessage) {
 			if strings.TrimSpace(u.Content.Text) != "" {
 				w.output = true
 			}
+		}
+	case "config_option_update":
+		if m := modelOption(u.ConfigOptions); m != "" && m != w.model {
+			w.model = m
+			w.usage.SetModel(m)
 		}
 	case "tool_call", "tool_call_update":
 		if w.busy {
@@ -579,16 +777,27 @@ func (w *worker) turnDone(m rpcMessage) {
 	w.interrupting = false
 	text := w.resultLocked()
 	output := w.output
+	denied := w.denied
 	queued := w.queue
 	w.queue = nil
 	w.resetTurnLocked()
 	stale := w.perms // the turn is over: the agent no longer waits for these
 	w.perms = map[string]*permReq{}
+	staleElicits := w.elicits
+	w.elicits = map[string]*elicitation{}
 
 	kind, msg := adapter.RunCompleted, text
 	switch {
 	case m.Error != nil:
 		kind, msg = adapter.RunFailed, (&callError{method: "session/prompt", rpc: m.Error}).Error()
+		if m.Error.Code == codeAuthRequired && w.prof.AuthHint != "" {
+			msg += "; " + w.prof.AuthHint
+		}
+	case !interrupted && r.StopReason == "cancelled" && w.prof.DenialEndsTurn && denied:
+		// The agent ends its turn on a plain denial (OpenCode); the
+		// controller did not interrupt anything.
+		msg = strings.TrimSpace(text + "\n\n(" + w.prof.Name + " ended the turn because a permission request was denied; " +
+			"a denial reason cannot be passed over ACP. Send a message to continue.)")
 	case interrupted || r.StopReason == "cancelled":
 		kind = adapter.RunCancelled
 	case r.StopReason == "end_turn" && w.prof.SilentFailures && !output:
@@ -602,17 +811,30 @@ func (w *worker) turnDone(m rpcMessage) {
 			msg += "\n" + text
 		}
 	}
+	if kind == adapter.RunCompleted && !interrupted && len(w.children) > 0 {
+		// The agent's subagents keep working after the turn: the run goes on
+		// until they finish (see childUpdate); follow-ups wait with it.
+		w.awaiting = true
+		w.queue = queued
+		w.mu.Unlock()
+		w.closePerms(stale)
+		w.closeElicits(staleElicits)
+		w.progress(true)
+		return
+	}
 	if len(queued) > 0 && kind != adapter.RunFailed {
 		// Follow-ups continue the same run (after an interrupt they replace
 		// the cancelled turn): no completion yet.
 		w.mu.Unlock()
 		w.closePerms(stale)
+		w.closeElicits(staleElicits)
 		go w.continueRun(strings.Join(queued, "\n\n"))
 		return
 	}
 	w.busy = false
 	w.mu.Unlock()
 	w.closePerms(stale)
+	w.closeElicits(staleElicits)
 	if len(queued) > 0 {
 		msg += fmt.Sprintf("\n(%d queued message(s) were not delivered)", len(queued))
 	}
@@ -631,18 +853,27 @@ func (w *worker) closePerms(perms map[string]*permReq) {
 }
 
 func (w *worker) recordUsage(u usage) {
-	if !w.prof.UsageCumulative {
-		return // per-turn semantics are not verified against a real agent
+	if !w.prof.UsageCumulative && !w.prof.UsagePerTurn {
+		return // the agent's semantics are not verified
 	}
 	total := u.Total
 	if total == 0 {
-		total = u.Input + u.Output + u.Thought
+		total = u.Input + u.Output + u.Thought + u.CachedRead + u.CachedWrite
 	}
+	input := u.Input
+	if !w.prof.UsageInputExcludesCache {
+		input = max(u.Input-u.CachedRead, 0)
+	}
+	t := protocol.Tokens{Input: input, Output: u.Output, CacheRead: u.CachedRead,
+		CacheWrite: u.CachedWrite, Reasoning: u.Thought, Total: total}
 	w.mu.Lock()
 	model := w.model
 	w.mu.Unlock()
-	w.usage.Set(model, protocol.Tokens{Input: max(u.Input-u.CachedRead, 0), Output: u.Output, CacheRead: u.CachedRead,
-		CacheWrite: u.CachedWrite, Reasoning: u.Thought, Total: total})
+	if w.prof.UsagePerTurn {
+		w.usage.Add(model, t)
+	} else {
+		w.usage.Set(model, t)
+	}
 	w.em.Emit(adapter.Event{Kind: adapter.UsageUpdated, Usage: w.usage.Snapshot()})
 }
 
@@ -651,6 +882,12 @@ func (w *worker) agentRequest(m rpcMessage) {
 	switch m.Method {
 	case "session/request_permission":
 		w.permission(m)
+	case "elicitation/create":
+		if !w.prof.Elicitation {
+			_ = w.replyError(m.ID, codeMethodNotFound, "agentmgr does not handle "+m.Method)
+			return
+		}
+		w.elicit(m)
 	default:
 		// fs/* and terminal/* are not advertised in clientCapabilities.
 		_ = w.replyError(m.ID, codeMethodNotFound, "agentmgr does not handle "+m.Method)
@@ -709,11 +946,46 @@ func (w *worker) permission(m rpcMessage) {
 				return protocol.Errorf(protocol.ErrQuestionClosed, "the agent no longer waits for this permission")
 			}
 			outcome, err := decide(r, p.Options)
+			if !r.Allow {
+				w.mu.Lock()
+				w.denied = true
+				w.mu.Unlock()
+			}
 			if werr := w.reply(m.ID, map[string]any{"outcome": outcome}); werr != nil {
 				return werr
 			}
 			return err
 		}})
+}
+
+// cancelRequest handles $/cancel_request: the agent withdrew one of its own
+// requests (a permission or an elicitation), so the controller's question is
+// closed and the request is answered with the request-cancelled error.
+func (w *worker) cancelRequest(params json.RawMessage) {
+	var p struct {
+		RequestID json.RawMessage `json:"requestId"`
+	}
+	if json.Unmarshal(params, &p) != nil || len(p.RequestID) == 0 {
+		return
+	}
+	key := string(p.RequestID)
+	if w.takePerm(key) {
+		w.em.Emit(adapter.Event{Kind: adapter.PermissionCancelled, NativeID: nativeID(p.RequestID)})
+		_ = w.replyError(p.RequestID, codeRequestCancelled, "request cancelled")
+		return
+	}
+	w.mu.Lock()
+	e := w.elicits[key]
+	delete(w.elicits, key)
+	var ids []string
+	if e != nil {
+		ids = e.withdraw()
+	}
+	w.mu.Unlock()
+	if e != nil {
+		w.cancelQuestions(ids)
+		_ = w.replyError(p.RequestID, codeRequestCancelled, "request cancelled")
+	}
 }
 
 func (w *worker) takePerm(key string) bool {

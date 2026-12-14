@@ -28,6 +28,7 @@ import (
 	"github.com/koreychenko/agentmgr/internal/adapter/codex"
 	"github.com/koreychenko/agentmgr/internal/adapter/hermes"
 	"github.com/koreychenko/agentmgr/internal/adapter/omp"
+	"github.com/koreychenko/agentmgr/internal/adapter/opencode"
 	"github.com/koreychenko/agentmgr/internal/config"
 	"github.com/koreychenko/agentmgr/internal/manager"
 	"github.com/koreychenko/agentmgr/internal/mcpserver"
@@ -196,11 +197,12 @@ func newSupervisor(cfg config.Config, log *slog.Logger) (*supervisor.Supervisor,
 		return nil, err
 	}
 	starters := map[protocol.AgentType]adapter.Starter{
-		protocol.AgentOMP:    omp.Starter(cfg.OMPBinary),
-		protocol.AgentClaude: claude.Starter(cfg.ClaudeBinary, cfg.ClaudePermissionMode),
-		protocol.AgentCodex:  codex.Starter(cfg.CodexBinary, cfg.CodexArgs...),
-		protocol.AgentCline:  cline.Starter(cfg.ClineBinary),
-		protocol.AgentHermes: hermes.Starter(cfg.HermesBinary),
+		protocol.AgentOMP:      omp.Starter(cfg.OMPBinary),
+		protocol.AgentClaude:   claude.Starter(cfg.ClaudeBinary, cfg.ClaudePermissionMode),
+		protocol.AgentCodex:    codex.Starter(cfg.CodexBinary, cfg.CodexArgs...),
+		protocol.AgentCline:    cline.Starter(cfg.ClineBinary),
+		protocol.AgentHermes:   hermes.Starter(cfg.HermesBinary),
+		protocol.AgentOpenCode: opencode.Starter(cfg.OpenCodeBinary),
 	}
 	return supervisor.New(cfg, starters, self, log.With("component", "supervisor")), nil
 }

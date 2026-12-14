@@ -4,13 +4,17 @@
 // The client side implemented here:
 //   - initialize advertises no client capabilities (no fs/*, no terminal/*), so the
 //     agent runs its own tools and asks for consent with session/request_permission;
-//   - session/new creates the native session; with Profile.WorkerTools the agentmgr
+//   - session/new creates the native session (session/resume reattaches a stopped
+//     one with Profile.Resume); with Profile.WorkerTools the agentmgr
 //     worker-tools MCP server (ask_controller, report_task_complete) is passed in
 //     mcpServers;
 //   - every turn is one session/prompt request whose response carries stopReason;
 //     session/update notifications stream text, tool calls and usage meanwhile;
 //   - session/cancel interrupts the turn; pending permission requests are then
-//     answered with the cancelled outcome, as the protocol requires.
+//     answered with the cancelled outcome, as the protocol requires;
+//   - with Profile.Elicitation, form elicitations (elicitation/create) become
+//     controller questions, one per field; $/cancel_request from the agent
+//     withdraws a pending permission or elicitation.
 //
 // Permission requests are never decided by the adapter: only the controller's
 // answer selects an option, and only an option of kind allow_once or reject_once.
@@ -34,6 +38,27 @@ type Profile struct {
 	// UsageCumulative means session/prompt's (unstable) usage field counts the
 	// whole session rather than the turn.
 	UsageCumulative bool
+	// UsagePerTurn means that usage field counts only the turn; turns are added up.
+	UsagePerTurn bool
+	// UsageInputExcludesCache means inputTokens does not include cachedReadTokens.
+	UsageInputExcludesCache bool
+	// Elicitation advertises form elicitation (clientCapabilities.elicitation.form)
+	// and turns elicitation/create requests into controller questions.
+	Elicitation bool
+	// Resume allows StartSpec.ResumeSessionID through session/resume, when the
+	// agent offers sessionCapabilities.resume.
+	Resume bool
+	// DenialEndsTurn means the agent ends the turn with stopReason cancelled
+	// when a permission is denied (OpenCode); such a turn completes instead of
+	// being reported as interrupted.
+	DenialEndsTurn bool
+	// ChildSessions advertises OpenCode's child-session updates. A run whose
+	// turn ends while subagents still work in the background waits for them
+	// and then joins the agent's continuation with one more turn.
+	ChildSessions bool
+	// Steering uses the agent's _session/steering extension request (OpenCode)
+	// for steer, when initialize advertises _meta.steering.supported.
+	Steering bool
 	// PermissionTimeout is how long the agent itself waits for a permission
 	// answer before denying on its own (0: no known limit). After it the request
 	// is reported withdrawn instead of staying open for the controller.

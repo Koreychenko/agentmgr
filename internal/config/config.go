@@ -72,6 +72,7 @@ type Config struct {
 	ClaudePermissionMode string `json:"claude_permission_mode,omitempty"`
 	ClineBinary          string `json:"cline_binary"`
 	HermesBinary         string `json:"hermes_binary"`
+	OpenCodeBinary       string `json:"opencode_binary"`
 	CodexBinary          string `json:"codex_binary"`
 	// CodexArgs are extra `codex app-server` arguments, e.g. ["-c", "approvals_reviewer=\"user\""].
 	CodexArgs    []string        `json:"codex_args,omitempty"`
@@ -100,6 +101,7 @@ func Default() Config {
 		CodexBinary:      "codex",
 		ClineBinary:      "cline",
 		HermesBinary:     "hermes",
+		OpenCodeBinary:   "opencode",
 		ResultInline:     16 << 10,
 		Hosts: map[string]Host{
 			"local": {Kind: "local"},

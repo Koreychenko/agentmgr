@@ -7,7 +7,7 @@ Restart=on-failure
 RestartSec=2
 # Workers are children of the supervisor; stopping it ends them (documented limit).
 KillMode=control-group
-Environment=PATH=%h/.local/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=%h/.local/bin:%h/.bun/bin:%h/.opencode/bin:/usr/local/bin:/usr/bin:/bin
 
 [Install]
 WantedBy=default.target

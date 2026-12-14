@@ -173,9 +173,9 @@ func (s *Service) host(name string) (HostLink, error) {
 // StartSession accepts a new worker session and asks the host to launch it.
 func (s *Service) StartSession(ctx context.Context, req protocol.StartSessionRequest) (protocol.StartSessionResponse, error) {
 	switch req.AgentType {
-	case protocol.AgentOMP, protocol.AgentClaude, protocol.AgentCodex, protocol.AgentCline, protocol.AgentHermes:
+	case protocol.AgentOMP, protocol.AgentClaude, protocol.AgentCodex, protocol.AgentCline, protocol.AgentHermes, protocol.AgentOpenCode:
 	default:
-		return protocol.StartSessionResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "agent_type must be omp, claude, codex, cline or hermes")
+		return protocol.StartSessionResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "agent_type must be omp, claude, codex, cline, hermes or opencode")
 	}
 	if err := protocol.ValidateResume(req.AgentType, req.ResumeSessionID); err != nil {
 		return protocol.StartSessionResponse{}, err

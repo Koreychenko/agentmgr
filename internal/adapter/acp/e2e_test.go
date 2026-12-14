@@ -330,6 +330,9 @@ func next(t *testing.T, ch <-chan adapter.Event, kinds ...adapter.Kind) adapter.
 			if !ok {
 				t.Fatalf("events closed waiting for %v", kinds)
 			}
+			if os.Getenv("AGENTMGR_ACP_E2E_DEBUG") != "" && ev.Kind != adapter.Progress {
+				t.Logf("event %v %q %q %v", ev.Kind, ev.Action, ev.Text, ev.Options)
+			}
 			for _, k := range kinds {
 				if ev.Kind == k {
 					return ev

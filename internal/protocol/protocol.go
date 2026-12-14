@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,11 +20,12 @@ const SchemaVersion = 1
 type AgentType string
 
 const (
-	AgentOMP    AgentType = "omp"
-	AgentClaude AgentType = "claude"
-	AgentCodex  AgentType = "codex"
-	AgentCline  AgentType = "cline"
-	AgentHermes AgentType = "hermes"
+	AgentOMP      AgentType = "omp"
+	AgentClaude   AgentType = "claude"
+	AgentCodex    AgentType = "codex"
+	AgentCline    AgentType = "cline"
+	AgentHermes   AgentType = "hermes"
+	AgentOpenCode AgentType = "opencode"
 )
 
 // Health is the availability dimension of a worker session.
@@ -292,13 +294,18 @@ func CodeOf(err error) ErrorCode {
 // Command DTOs (MCP and HTTP API).
 
 type StartSessionRequest struct {
-	ResumeSessionID string    `json:"resume_session_id,omitempty" jsonschema:"Full native UUID of a stopped Claude, OMP or Codex session on the same host and in the same cwd. Not an agentmgr ses_ ID."`
+	ResumeSessionID string    `json:"resume_session_id,omitempty" jsonschema:"Native ID of a stopped session on the same host and in the same cwd: the full UUID for Claude, OMP or Codex; for OpenCode its own session ID (ses_ followed by 26 letters and digits, e.g. ses_d8be7f37fffequusAqKDCqizln). Never an agentmgr session_id (ses_<uuid>)."`
 	CommandID       string    `json:"command_id" jsonschema:"unique idempotency key; reuse the same value when retrying"`
-	AgentType       AgentType `json:"agent_type" jsonschema:"omp, claude, codex, cline or hermes"`
+	AgentType       AgentType `json:"agent_type" jsonschema:"omp, claude, codex, cline, hermes or opencode"`
 	Host            string    `json:"host" jsonschema:"host name as list_hosts shows it; local is this machine"`
 	Cwd             string    `json:"cwd" jsonschema:"absolute working directory on that host"`
 	Prompt          string    `json:"prompt" jsonschema:"initial task for the worker"`
 }
+
+// openCodeSessionID is OpenCode's own session ID: "ses_", 12 hex digits of
+// (inverted) time and 14 base62 characters. It shares the "ses_" prefix with
+// agentmgr's session IDs (ses_<uuid>), which never match it.
+var openCodeSessionID = regexp.MustCompile(`^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$`)
 
 // ValidateResume restricts the native selector to one exact ID, never a path,
 // prefix, picker or a CLI option.
@@ -308,6 +315,11 @@ func ValidateResume(agent AgentType, id string) error {
 	}
 	switch agent {
 	case AgentClaude, AgentOMP, AgentCodex:
+	case AgentOpenCode:
+		if !openCodeSessionID.MatchString(id) {
+			return Errorf(ErrInvalidArgument, "resume_session_id must be a full OpenCode session ID (ses_ followed by 26 letters and digits), not an agentmgr session_id")
+		}
+		return nil
 	default:
 		return Errorf(ErrInvalidArgument, "resume_session_id is not supported for %s", agent)
 	}
