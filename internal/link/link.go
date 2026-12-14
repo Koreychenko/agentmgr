@@ -23,6 +23,7 @@ const MaxLine = 4 << 20
 // Operations.
 const (
 	OpStart         = "start"
+	OpResumeWorker  = "resume_worker"
 	OpSend          = "send"
 	OpAnswer        = "answer"
 	OpPermission    = "permission"
@@ -39,11 +40,12 @@ const (
 // Request bodies.
 
 type StartWorker struct {
-	SessionID string             `json:"session_id"`
-	RunID     string             `json:"run_id"`
-	AgentType protocol.AgentType `json:"agent_type"`
-	Cwd       string             `json:"cwd"`
-	Prompt    string             `json:"prompt"`
+	ResumeSessionID string             `json:"resume_session_id,omitempty"`
+	SessionID       string             `json:"session_id"`
+	RunID           string             `json:"run_id"`
+	AgentType       protocol.AgentType `json:"agent_type"`
+	Cwd             string             `json:"cwd"`
+	Prompt          string             `json:"prompt"`
 }
 
 type SendInput struct {

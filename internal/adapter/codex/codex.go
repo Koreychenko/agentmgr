@@ -85,6 +85,19 @@ type rpcError struct {
 
 func start(ctx context.Context, binary string, args []string, spec adapter.StartSpec) (*worker, error) {
 	cmd := exec.Command(binary, append([]string{"app-server"}, args...)...)
+	if spec.ResumeSessionID != "" {
+		// thread/resume cannot register dynamicTools on a terminal thread.
+		// Use a process-local worker MCP, never the controller's manager socket.
+		command, _ := json.Marshal(spec.SelfBinary)
+		argv, _ := json.Marshal([]string{"worker-tools", "--session", spec.SessionID, "--socket", spec.SupervisorSocket})
+		cmd.Args = append(cmd.Args,
+			"-c", "mcp_servers.agentmgr_worker.command="+string(command),
+			"-c", "mcp_servers.agentmgr_worker.args="+string(argv),
+			"-c", "mcp_servers.agentmgr_worker.required=true",
+			"-c", "mcp_servers.agentmgr_worker.tool_timeout_sec=86400",
+			"-c", `mcp_servers.agentmgr_worker.tools.ask_controller.approval_mode="approve"`,
+			"-c", `mcp_servers.agentmgr_worker.tools.report_task_complete.approval_mode="approve"`)
+	}
 	cmd.Dir = spec.Cwd
 	cmd.Env = append(os.Environ(), "AGENTMGR_WORKER=1", "AGENTMGR_SESSION_ID="+spec.SessionID, "NO_COLOR=1") // plain stderr for crash details
 	p, err := adapter.StartProc(cmd)
@@ -107,13 +120,19 @@ func start(ctx context.Context, binary string, args []string, spec adapter.Start
 	if err := w.notify("initialized", nil); err != nil {
 		return fail("initialized", err)
 	}
-	res, err := w.call(ctx, "thread/start", map[string]any{
-		"cwd":                   spec.Cwd,
-		"developerInstructions": workerInstructions,
-		"dynamicTools":          dynamicTools(),
-	})
+	method := "thread/start"
+	params := map[string]any{"cwd": spec.Cwd, "developerInstructions": workerInstructions}
+	if spec.ResumeSessionID == "" {
+		params["dynamicTools"] = dynamicTools()
+	} else {
+		method = "thread/resume"
+		params["threadId"] = spec.ResumeSessionID
+		params["excludeTurns"] = true
+		params["developerInstructions"] = workerInstructions + " Use the agentmgr_worker MCP server for both tools."
+	}
+	res, err := w.call(ctx, method, params)
 	if err != nil {
-		return fail("thread/start", err)
+		return fail(method, err)
 	}
 	var ts struct {
 		Thread struct {
@@ -122,7 +141,10 @@ func start(ctx context.Context, binary string, args []string, spec adapter.Start
 		Model string `json:"model"`
 	}
 	if err := json.Unmarshal(res, &ts); err != nil || ts.Thread.ID == "" {
-		return fail("thread/start", fmt.Errorf("no thread id in %s", res))
+		return fail(method, fmt.Errorf("missing thread id"))
+	}
+	if spec.ResumeSessionID != "" && ts.Thread.ID != spec.ResumeSessionID {
+		return fail(method, fmt.Errorf("unexpected thread id %q", ts.Thread.ID))
 	}
 	w.mu.Lock()
 	w.threadID, w.model = ts.Thread.ID, ts.Model

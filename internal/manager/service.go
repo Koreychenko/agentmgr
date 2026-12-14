@@ -177,6 +177,9 @@ func (s *Service) StartSession(ctx context.Context, req protocol.StartSessionReq
 	default:
 		return protocol.StartSessionResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "agent_type must be omp, claude, codex, cline or hermes")
 	}
+	if err := protocol.ValidateResume(req.AgentType, req.ResumeSessionID); err != nil {
+		return protocol.StartSessionResponse{}, err
+	}
 	if !filepath.IsAbs(req.Cwd) {
 		return protocol.StartSessionResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "cwd must be an absolute path")
 	}
@@ -206,8 +209,12 @@ func (s *Service) StartSession(ctx context.Context, req protocol.StartSessionReq
 			return protocol.StartSessionResponse{}, err
 		}
 		s.signal()
-		callErr := h.Call(ctx, link.OpStart, link.StartWorker{SessionID: resp.SessionID, RunID: resp.RunID,
-			AgentType: req.AgentType, Cwd: ses.Cwd, Prompt: req.Prompt}, nil)
+		op := link.OpStart
+		if req.ResumeSessionID != "" {
+			op = link.OpResumeWorker // old supervisors must reject, not ignore, resume
+		}
+		callErr := h.Call(ctx, op, link.StartWorker{SessionID: resp.SessionID, RunID: resp.RunID,
+			AgentType: req.AgentType, Cwd: ses.Cwd, Prompt: req.Prompt, ResumeSessionID: req.ResumeSessionID}, nil)
 		if callErr != nil {
 			s.failStart(context.WithoutCancel(ctx), resp.SessionID, resp.RunID, callErr)
 		}

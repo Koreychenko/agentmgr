@@ -98,12 +98,33 @@ func TestStartSessionIdempotentAndConflict(t *testing.T) {
 	}
 }
 
+func TestResumeDoesNotReplayAcrossHistories(t *testing.T) {
+	svc, host := newTestService(t)
+	req := protocol.StartSessionRequest{CommandID: "resume", AgentType: protocol.AgentClaude, Host: "local",
+		Cwd: "/a", Prompt: "continue", ResumeSessionID: "bf93b17c-f870-4822-a59e-fdb58daaa208"}
+	first, err := svc.StartSession(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := svc.StartSession(t.Context(), req)
+	if err != nil || second != first || host.count(link.OpResumeWorker) != 1 || host.bodies[0].(link.StartWorker).ResumeSessionID != req.ResumeSessionID {
+		t.Fatalf("resume retry: %+v, %v, calls=%v", second, err, host.calls)
+	}
+	req.ResumeSessionID = "bf93b17c-f870-4822-a59e-fdb58daaa209"
+	if _, err := svc.StartSession(t.Context(), req); protocol.CodeOf(err) != protocol.ErrCommandConflict {
+		t.Fatalf("different history: %v", err)
+	}
+}
+
 func TestStartSessionValidation(t *testing.T) {
 	svc, fh := newTestService(t)
 	for _, req := range []protocol.StartSessionRequest{
 		{CommandID: "v1", AgentType: protocol.AgentOMP, Host: "local", Cwd: "rel", Prompt: "p"},
 		{CommandID: "v2", AgentType: protocol.AgentOMP, Host: "nope", Cwd: "/a", Prompt: "p"},
 		{CommandID: "v3", AgentType: "gpt", Host: "local", Cwd: "/a", Prompt: "p"},
+		{CommandID: "v4", AgentType: protocol.AgentOMP, Host: "local", Cwd: "/a", Prompt: "p", ResumeSessionID: "../session.jsonl"},
+		{CommandID: "v5", AgentType: protocol.AgentClaude, Host: "local", Cwd: "/a", Prompt: "p", ResumeSessionID: "ses_123"},
+		{CommandID: "v6", AgentType: protocol.AgentHermes, Host: "local", Cwd: "/a", Prompt: "p", ResumeSessionID: "bf93b17c-f870-4822-a59e-fdb58daaa208"},
 	} {
 		if _, err := svc.StartSession(context.Background(), req); err == nil {
 			t.Fatalf("%s: expected error", req.CommandID)

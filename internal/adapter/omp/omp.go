@@ -50,6 +50,9 @@ type worker struct {
 
 func start(ctx context.Context, binary string, spec adapter.StartSpec) (*worker, error) {
 	cmd := exec.Command(binary, "--mode", "rpc", "--cwd", spec.Cwd)
+	if spec.ResumeSessionID != "" {
+		cmd.Args = append(cmd.Args, "--resume", spec.ResumeSessionID)
+	}
 	cmd.Dir = spec.Cwd
 	// Marks the process as a worker so an installed agentmgr receiver stays inactive in it.
 	cmd.Env = append(os.Environ(), "AGENTMGR_WORKER=1", "AGENTMGR_SESSION_ID="+spec.SessionID)
@@ -104,6 +107,10 @@ func start(ctx context.Context, binary string, spec adapter.StartSpec) (*worker,
 		} `json:"model"`
 	}
 	_ = json.Unmarshal(st, &state)
+	if spec.ResumeSessionID != "" && state.SessionID != spec.ResumeSessionID {
+		w.Kill(syscall.SIGKILL)
+		return nil, fmt.Errorf("omp did not resume session %s", spec.ResumeSessionID)
+	}
 	w.usage.SetModel(state.Model.ID)
 	w.em.Emit(adapter.Event{Kind: adapter.Ready, NativeSessionID: state.SessionID})
 	if err := w.Send(ctx, spec.Prompt, protocol.DeliverQueue); err != nil {

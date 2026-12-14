@@ -65,9 +65,10 @@ type Event struct {
 
 // StartSpec describes a worker launch.
 type StartSpec struct {
-	SessionID string
-	Cwd       string
-	Prompt    string
+	ResumeSessionID string
+	SessionID       string
+	Cwd             string
+	Prompt          string
 	// SupervisorSocket is used by worker-tools inside Claude workers.
 	SupervisorSocket string
 	// SelfBinary is the path of the agentmgr binary (for worker-tools).

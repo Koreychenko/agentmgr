@@ -22,6 +22,26 @@ func testSupervisor(t *testing.T) (*Supervisor, *wstate) {
 	return s, ws
 }
 
+func TestResumeReservesNativeSessionDuringStartup(t *testing.T) {
+	s, _ := testSupervisor(t)
+	release := make(chan struct{})
+	defer close(release)
+	s.starters = map[protocol.AgentType]adapter.Starter{
+		protocol.AgentClaude: func(context.Context, adapter.StartSpec) (adapter.Worker, error) {
+			<-release
+			return nil, context.Canceled
+		},
+	}
+	in := link.StartWorker{SessionID: "ses_a", AgentType: protocol.AgentClaude, ResumeSessionID: "bf93b17c-f870-4822-a59e-fdb58daaa208"}
+	if err := s.start(in); err != nil {
+		t.Fatal(err)
+	}
+	in.SessionID = "ses_b"
+	if err := s.start(in); protocol.CodeOf(err) != protocol.ErrBusy {
+		t.Fatalf("duplicate writer: %v", err)
+	}
+}
+
 // waitPermission waits for the permission.required event and returns its payload.
 func waitPermission(t *testing.T, s *Supervisor) protocol.PermissionPayload {
 	t.Helper()

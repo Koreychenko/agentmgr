@@ -17,6 +17,7 @@ func NewHandler(svc *Service, log *slog.Logger) http.Handler {
 	h := &api{svc: svc, log: log}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/sessions", jsonCmd(h, svc.StartSession))
+	mux.HandleFunc("POST /v1/sessions/resume", jsonCmd(h, svc.StartSession))
 	mux.HandleFunc("GET /v1/sessions", func(w http.ResponseWriter, r *http.Request) {
 		v, err := svc.ListSessions(r.Context(), r.URL.Query().Get("all") == "1")
 		h.reply(w, v, err)

@@ -292,11 +292,30 @@ func CodeOf(err error) ErrorCode {
 // Command DTOs (MCP and HTTP API).
 
 type StartSessionRequest struct {
-	CommandID string    `json:"command_id" jsonschema:"unique idempotency key; reuse the same value when retrying"`
-	AgentType AgentType `json:"agent_type" jsonschema:"omp, claude, codex, cline or hermes"`
-	Host      string    `json:"host" jsonschema:"host name as list_hosts shows it; local is this machine"`
-	Cwd       string    `json:"cwd" jsonschema:"absolute working directory on that host"`
-	Prompt    string    `json:"prompt" jsonschema:"initial task for the worker"`
+	ResumeSessionID string    `json:"resume_session_id,omitempty" jsonschema:"Full native UUID of a stopped Claude, OMP or Codex session on the same host and in the same cwd. Not an agentmgr ses_ ID."`
+	CommandID       string    `json:"command_id" jsonschema:"unique idempotency key; reuse the same value when retrying"`
+	AgentType       AgentType `json:"agent_type" jsonschema:"omp, claude, codex, cline or hermes"`
+	Host            string    `json:"host" jsonschema:"host name as list_hosts shows it; local is this machine"`
+	Cwd             string    `json:"cwd" jsonschema:"absolute working directory on that host"`
+	Prompt          string    `json:"prompt" jsonschema:"initial task for the worker"`
+}
+
+// ValidateResume restricts the native selector to one exact ID, never a path,
+// prefix, picker or a CLI option.
+func ValidateResume(agent AgentType, id string) error {
+	if id == "" {
+		return nil
+	}
+	switch agent {
+	case AgentClaude, AgentOMP, AgentCodex:
+	default:
+		return Errorf(ErrInvalidArgument, "resume_session_id is not supported for %s", agent)
+	}
+	u, err := uuid.Parse(id)
+	if err != nil || u == uuid.Nil || u.String() != id {
+		return Errorf(ErrInvalidArgument, "resume_session_id must be a full lowercase native UUID")
+	}
+	return nil
 }
 
 type StartSessionResponse struct {

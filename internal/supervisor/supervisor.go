@@ -55,6 +55,8 @@ type pendingReq struct {
 }
 
 type wstate struct {
+	agentType  protocol.AgentType
+	nativeID   string // protected by Supervisor.mu; reserved before a resume starts
 	sessionID  string
 	generation int64
 	w          adapter.Worker
@@ -153,10 +155,13 @@ func (s *Supervisor) worker(sessionID string) (*wstate, error) {
 // Handle implements link.Handler for manager and worker-tools requests.
 func (s *Supervisor) Handle(ctx context.Context, op string, body json.RawMessage) (any, error) {
 	switch op {
-	case link.OpStart:
+	case link.OpStart, link.OpResumeWorker:
 		var in link.StartWorker
 		if err := json.Unmarshal(body, &in); err != nil {
 			return nil, err
+		}
+		if (op == link.OpResumeWorker) != (in.ResumeSessionID != "") {
+			return nil, protocol.Errorf(protocol.ErrInvalidArgument, "inconsistent resume request")
 		}
 		return nil, s.start(in)
 	case link.OpSend:
@@ -241,6 +246,9 @@ func (s *Supervisor) snapshot() link.Snapshot {
 }
 
 func (s *Supervisor) start(in link.StartWorker) error {
+	if err := protocol.ValidateResume(in.AgentType, in.ResumeSessionID); err != nil {
+		return err
+	}
 	starter := s.starters[in.AgentType]
 	if starter == nil {
 		return protocol.Errorf(protocol.ErrInvalidArgument, "unknown agent_type %q", in.AgentType)
@@ -250,7 +258,16 @@ func (s *Supervisor) start(in link.StartWorker) error {
 		s.mu.Unlock()
 		return nil // idempotent: already started
 	}
-	ws := &wstate{sessionID: in.SessionID, generation: time.Now().UnixNano(), startedAt: time.Now(),
+	if in.ResumeSessionID != "" {
+		for _, other := range s.workers {
+			if other.agentType == in.AgentType && other.nativeID == in.ResumeSessionID {
+				s.mu.Unlock()
+				return protocol.Errorf(protocol.ErrBusy, "native session already managed by %s", other.sessionID)
+			}
+		}
+	}
+	ws := &wstate{agentType: in.AgentType, nativeID: in.ResumeSessionID,
+		sessionID: in.SessionID, generation: time.Now().UnixNano(), startedAt: time.Now(),
 		runID: in.RunID, run: protocol.RunRunning, pending: map[string]*pendingReq{}, lastProgress: time.Now()}
 	s.workers[in.SessionID] = ws
 	s.mu.Unlock()
@@ -259,6 +276,7 @@ func (s *Supervisor) start(in link.StartWorker) error {
 		ctx, cancel := context.WithTimeout(context.Background(), s.cfg.Timeouts.Startup.D())
 		defer cancel()
 		w, err := starter(ctx, adapter.StartSpec{SessionID: in.SessionID, Cwd: in.Cwd, Prompt: in.Prompt,
+			ResumeSessionID:  in.ResumeSessionID,
 			SupervisorSocket: s.cfg.SupervisorSocket, SelfBinary: s.self})
 		if err != nil {
 			s.mu.Lock()
@@ -455,6 +473,9 @@ func (s *Supervisor) pump(ws *wstate) {
 		ws.mu.Unlock()
 		switch ev.Kind {
 		case adapter.Ready:
+			s.mu.Lock()
+			ws.nativeID = ev.NativeSessionID
+			s.mu.Unlock()
 			ws.mu.Lock()
 			ws.ready = true
 			ws.mu.Unlock()
@@ -630,7 +651,7 @@ func (s *Supervisor) probe(ws *wstate, w adapter.Worker, runID string) {
 	}
 }
 
-// workerRequest serves blocking requests from worker-tools (Claude workers).
+// workerRequest serves blocking requests from worker-tools (Claude and resumed Codex).
 func (s *Supervisor) workerRequest(ctx context.Context, in link.WorkerRequest) (any, error) {
 	ws, err := s.worker(in.SessionID)
 	if err != nil {

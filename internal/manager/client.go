@@ -68,7 +68,12 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 }
 
 func (c *Client) StartSession(ctx context.Context, in protocol.StartSessionRequest) (out protocol.StartSessionResponse, err error) {
-	err = c.do(ctx, http.MethodPost, "/v1/sessions", in, &out)
+	path := "/v1/sessions"
+	if in.ResumeSessionID != "" {
+		// Old managers ignore unknown JSON fields. Never silently start fresh.
+		path += "/resume"
+	}
+	err = c.do(ctx, http.MethodPost, path, in, &out)
 	return
 }
 

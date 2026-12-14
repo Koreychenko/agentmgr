@@ -35,9 +35,10 @@ func Starter(binary, mode string) adapter.Starter {
 }
 
 type worker struct {
-	proc    *adapter.Proc
-	em      *adapter.Emitter
-	cfgPath string
+	resumeID string
+	proc     *adapter.Proc
+	em       *adapter.Emitter
+	cfgPath  string
 
 	mu        sync.Mutex
 	nextReq   int
@@ -69,12 +70,15 @@ func start(binary, mode string, spec adapter.StartSpec) (*worker, error) {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
-	sessionUUID := uuid.NewString()
+	flag, id := "--resume", spec.ResumeSessionID
+	if id == "" {
+		flag, id = "--session-id", uuid.NewString()
+	}
 	cmd := exec.Command(binary, "-p",
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
 		"--verbose",
-		"--session-id", sessionUUID,
+		flag, id,
 		"--mcp-config", cfgPath,
 		"--settings", settingsPath,
 		"--allowedTools", "mcp__"+MCPServerName+"__ask_controller,mcp__"+MCPServerName+"__report_task_complete",
@@ -92,7 +96,7 @@ func start(binary, mode string, spec adapter.StartSpec) (*worker, error) {
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("start claude: %w", err)
 	}
-	w := &worker{proc: p, em: adapter.NewEmitter(), cfgPath: dir, usage: adapter.UsageTracker{SubagentsCounted: true}}
+	w := &worker{proc: p, em: adapter.NewEmitter(), cfgPath: dir, resumeID: spec.ResumeSessionID, usage: adapter.UsageTracker{SubagentsCounted: true}}
 	go w.read()
 	if err := w.Send(context.Background(), spec.Prompt, protocol.DeliverQueue); err != nil {
 		w.Kill(syscall.SIGKILL)
@@ -210,6 +214,10 @@ func (w *worker) read() {
 	_ = link.ScanJSONL(w.proc.Stdout, link.MaxLine, func(line []byte) {
 		var f streamFrame
 		if json.Unmarshal(line, &f) != nil {
+			return
+		}
+		if w.resumeID != "" && !w.ready && f.Type == "system" && f.Subtype == "init" && f.SessionID != w.resumeID {
+			w.Kill(syscall.SIGKILL)
 			return
 		}
 		w.handle(f)
