@@ -1,130 +1,109 @@
-# agentmgr — менеджер фоновых агентов (прототип)
+# agentmgr — background agent manager
 
-Управляющая сессия (OMP, Claude Code или Codex) запускает фоновые сессии OMP, Claude Code, Codex, Cline и
-Hermes Agent — на этой
-машине или на удалённых Linux-хостах по ssh — через MCP и
-**автоматически** получает в ту же сессию их вопросы, запросы разрешений, результаты и сбои — без
-polling'а и без tmux/scraping терминала.
+🇬🇧 [English](README.md) · 🇷🇺 [Русский](README.ru.md) · 🇪🇸 [Español](README.es.md)
 
-Дизайн: `docs/superpowers/specs/2026-12-11-agent-manager-design.md`.
+Use a single OMP, Claude Code or Codex session to run OMP, Claude Code, Codex, Cline and Hermes Agent locally or on remote Linux hosts over SSH. Start workers through MCP. Their questions, permission requests, results and failures come back to the same session automatically. No polling, tmux or terminal scraping.
+
+[Design](docs/superpowers/specs/2026-12-11-agent-manager-design.md)
 
 ```text
-управляющая сессия ── MCP-инструменты ──────────┐
-     └── события (расширение / хуки / мост) ───┤  unix socket 0600
-                                               ▼
-                 `agentmgr serve` (manager, SQLite, встроенный локальный supervisor)
-                   │ unix socket          │ ssh <host-a> agentmgr supervisor attach   │ ssh <host-b> …
-                   ▼                      ▼                                           ▼
-          локальный supervisor    `agentmgr supervisor` на host-a       `agentmgr supervisor` на host-b
-           ├─ omp --mode rpc        (systemd --user)                      (systemd --user)
-           ├─ claude -p stream-json  ├─ omp / claude / codex               ├─ omp / claude / codex
-           ├─ codex app-server       …                                     …
-           └─ cline --acp / hermes acp (ACP)
+Controller (OMP / Claude Code / Codex)
+  │ MCP ↓   ↑ events (extension / hooks / bridge)
+  │ Unix socket (0600)
+agentmgr serve (SQLite)
+  ├─ Local supervisor (built in)
+  │  ├─ omp --mode rpc
+  │  ├─ claude -p stream-json
+  │  ├─ codex app-server
+  │  └─ cline --acp / hermes acp
+  └─ ssh <host> agentmgr supervisor attach
+     └─ agentmgr supervisor (systemd --user)
+        └─ omp / claude / codex / cline / hermes
 ```
 
-## Установка
+## Installation
 
-Нужны Linux с `systemd --user`, Go 1.26 и хотя бы один из агентов (`omp`, `claude`, `codex`, `cline`,
-`hermes`) в `PATH`. Cline и Hermes — только воркеры, см. [docs/acp-workers.md](docs/acp-workers.md).
+You need Linux with `systemd --user`, Go 1.26 and at least one agent (`omp`, `claude`, `codex`, `cline` or `hermes`) on your `PATH`. Cline and Hermes [can only run as workers](docs/acp-workers.md).
 
 ```bash
-make install-local     # бинарник в ~/.local/bin, менеджер как systemd --user сервис
+make install-local
 ```
 
-После этого доступен хост `local` — эта машина. Конфиг необязателен: `~/.config/agentmgr/config.json`
-(любое поле, которого нет в файле, берётся по умолчанию), например `{"timeouts":{"host_loss":"45s"}}`.
+This installs the binary in `~/.local/bin` and the manager as a `systemd --user` service. The host `local` now points to this machine. Configuration is optional: set only the values you want to override in `~/.config/agentmgr/config.json`, for example `{"timeouts":{"host_loss":"45s"}}`.
 
-## Удалённые хосты
+## Remote hosts
 
-Воркеры можно запускать на любом числе удалённых Linux-хостов. Правило одно: **на каждом удалённом хосте
-работает свой `agentmgr supervisor` (сервис `systemd --user`), а менеджер на вашей машине держит с каждым
-из них ssh-подключение** (`ssh <цель> agentmgr supervisor attach`). Воркеры принадлежат supervisor'у своего
-хоста, поэтому переживают обрывы связи и рестарт менеджера.
+Each remote host runs its own `agentmgr supervisor` as a `systemd --user` service. The manager keeps an SSH connection to each supervisor (`ssh <target> agentmgr supervisor attach`). The supervisor owns the worker processes, so **remote workers survive disconnects and manager restarts**. You can connect as many hosts as you need.
 
-Что нужно от хоста:
+Each host needs:
 
-- Linux x86_64 или arm64 с `systemd --user`;
-- вход по ssh **без пароля** (ключ или ssh-agent): `ssh <цель> true` должен проходить без вопросов;
-- установленные на хосте агенты (`omp`, `claude`, `codex`, `cline`, `hermes`) с их собственными логинами и настройками —
-  agentmgr их не ставит и не настраивает.
+- Linux on x86_64 or arm64 with `systemd --user`.
+- Passwordless SSH via a key or ssh-agent. `ssh <target> true` must succeed without prompting.
+- The agents you plan to use, already installed, configured and signed in. agentmgr does not set them up for you.
 
-Подключение — одной командой, имя хоста вы выбираете сами (оно же `host` в `start_session`):
+Choose a name for `host` in `start_session`. By default it doubles as the SSH target (including aliases from `~/.ssh/config`). Use `SSH` to specify a different target:
 
 ```bash
-make install-remote HOST=devbox                    # ssh-цель = имя хоста (алиас из ~/.ssh/config)
-make install-remote HOST=gpu SSH=me@10.0.0.7       # другая ssh-цель
+make install-remote HOST=devbox
+make install-remote HOST=gpu SSH=me@10.0.0.7
 ```
 
-`make install-remote` собирает agentmgr под архитектуру хоста и вызывает `agentmgr host add`, который:
+`make install-remote` builds for the target architecture and runs `agentmgr host add`, which:
 
-1. проверяет ssh и определяет ОС и архитектуру хоста;
-2. копирует бинарник в `~/.local/bin/agentmgr` на хосте и ставит сервис `agentmgr-supervisor`;
-3. проверяет, какие агенты видны supervisor'у, и включён ли linger (без него `systemd --user` и воркеры
-   останавливаются, когда вы выходите из всех сессий на хосте: `sudo loginctl enable-linger <user>`);
-4. добавляет хост в `~/.config/agentmgr/config.json`;
-5. просит работающий менеджер подключиться — без рестарта, локальные воркеры не страдают.
+1. Checks SSH access and detects the OS and architecture.
+2. Copies the binary to `~/.local/bin/agentmgr` on the host and installs the `agentmgr-supervisor` service.
+3. Checks which agents the supervisor can find and whether lingering is enabled. Without it, logging out of the last session stops `systemd --user` and the workers. Enable it with `sudo loginctl enable-linger <user>`.
+4. Adds the host to `~/.config/agentmgr/config.json`.
+5. Asks the running manager to connect without restarting or interrupting local workers.
 
-Если архитектура хоста совпадает с вашей, можно без make: `agentmgr host add devbox [-ssh me@host]`.
-Повторный `host add` обновляет бинарник на хосте (откажется, если на хосте открыты сессии; `-force`
-завершит их воркеров).
+If the architectures match, you can skip Make: `agentmgr host add devbox [-ssh me@host]`. Running `host add` again updates the remote binary. It refuses to update with open sessions unless you pass `-force`, **which terminates their workers**.
 
 ```bash
-agentmgr host list                          # хосты и состояние подключения (то же — инструмент list_hosts)
-agentmgr host remove devbox [-uninstall]    # убрать из конфига (и удалить supervisor с хоста)
+agentmgr host list
+agentmgr host remove devbox [-uninstall]
 ```
 
-Удаление или изменение хоста вступает в силу после рестарта менеджера
-(`systemctl --user restart agentmgr-manager`; локальные воркеры при этом завершаются).
+`host list` shows connection status, just like `list_hosts`. Removing a host drops it from the configuration; `-uninstall` also removes the remote supervisor. Changes and removals take effect after `systemctl --user restart agentmgr-manager`. **Restarting stops local workers.**
 
-Запись хоста в конфиге: `{"hosts":{"devbox":{"kind":"ssh"},"gpu":{"kind":"ssh","ssh_target":"me@10.0.0.7"}}}`;
-`ssh_target` по умолчанию равен имени, `remote_binary` — `.local/bin/agentmgr`.
+Example configuration (`ssh_target` defaults to the host name and `remote_binary` to `.local/bin/agentmgr`):
 
-Один supervisor обслуживает один менеджер: не подключайте один и тот же хост (и пользователя на нём) к двум
-менеджерам — у supervisor'а общий журнал событий, и они будут подтверждать события друг за друга.
+```json
+{"hosts":{"devbox":{"kind":"ssh"},"gpu":{"kind":"ssh","ssh_target":"me@10.0.0.7"}}}
+```
 
-## Управляющая сессия
+**Use one manager per supervisor.** Two managers connected to the same host and user would acknowledge each other's events in the shared supervisor log.
 
-Управляющий агент запускается через agentmgr — в своём обычном интерфейсе, все аргументы передаются агенту:
+## Controller session
+
+Start the controller through agentmgr. You get the usual interface, and agentmgr passes all arguments through:
 
 ```bash
-agentmgr omp [аргументы omp]
-agentmgr claude [аргументы claude]
-agentmgr codex [аргументы codex]
+agentmgr omp [args]
+agentmgr claude [args]
+agentmgr codex [args]
 ```
 
-- **`agentmgr omp`** — `omp -e <receiver>`: расширение (встроено в бинарник, пишется в
-  `~/.cache/agentmgr/`) регистрирует инструменты agentmgr (через `agentmgr tools` / `agentmgr call`)
-  и доставляет события в сессию (`sendMessage` + `triggerTurn`). Ничего в `~/.omp` не ставится.
-- **`agentmgr claude`** — `claude --mcp-config … --settings …`: инструменты из `agentmgr mcp`, события — через
-  хуки `SessionStart`/`Stop` с `asyncRewake`: фоновый `agentmgr claude-wait` ждёт значимые события, печатает
-  их и завершается с кодом 2, что будит сессию (и простаивающую); после каждого хода waiter взводится заново,
-  на сессию он один. В интерфейсе это «Stop hook feedback». Ваши настройки Claude не меняются.
-  Claude Code channels сознательно не используются: экспериментальная функция, требующая разрешения организации.
-- **`agentmgr codex`** — agentmgr поднимает собственный `codex app-server` (сокет в `$XDG_RUNTIME_DIR/agentmgr/`),
-  запускает поверх него обычный интерфейс (`codex --remote unix://…`) и остаётся родителем обоих процессов.
-  App-server получает MCP-сервер agentmgr (его инструменты одобрены заранее) и инструкции управляющего (`-c`),
-  а мост (`internal/codexctl`) — второй клиент app-server по WebSocket — находит тред интерфейса и, когда он
-  простаивает, запускает в нём ход с событиями (`turn/start`). Если идёт ход, события ждут его окончания.
-  Запросы разрешений из таких ходов приходят в интерфейс, то есть вам. Журнал: `~/.cache/agentmgr/codex-controller.log`.
+- **OMP** runs as `omp -e <receiver>`. The embedded extension is written to `~/.cache/agentmgr/`. It registers tools via `agentmgr tools` and `agentmgr call` and delivers events via `sendMessage` and `triggerTurn`. Nothing is installed in `~/.omp`.
+- **Claude Code** runs as `claude --mcp-config … --settings …`. `agentmgr mcp` provides tools. The `SessionStart` and `Stop` hooks use `asyncRewake`: one background `agentmgr claude-wait` per session prints actionable events and exits with code 2 to wake even an idle session. It rearms after each turn. The UI shows “Stop hook feedback”. Your settings stay intact. This avoids Claude Code channels, an experimental feature requiring organization approval.
+- **Codex** starts a dedicated `codex app-server` with a socket under `$XDG_RUNTIME_DIR/agentmgr/` and the standard UI (`codex --remote unix://…`). agentmgr remains the parent of both. The server receives the agentmgr MCP server with preapproved tools and controller instructions via `-c`. A second WebSocket client (`internal/codexctl`) finds the UI thread and delivers events via `turn/start` once the thread is idle. Permission requests appear in your UI. Log: `~/.cache/agentmgr/codex-controller.log`.
 
-Восстановление сессий — штатными средствами агента, аргументы передаются как есть:
-`agentmgr omp --resume <id>` (`--continue`, `--restore`), `agentmgr claude --resume <id>` (`--continue`),
-`agentmgr codex resume <id>` (`resume --last`). Восстановленная сессия снова получает инструменты и события.
-Подсказка Codex при выходе («codex --remote unix://… resume …») указывает на сокет, которого уже нет, —
-используйте `agentmgr codex resume <id>`.
+Resume with the agent's own arguments to reconnect tools and events:
 
-Управляющая сессия одна: события подтверждаются (ack) общим курсором менеджера.
+- `agentmgr omp --resume <id>` (`--continue`, `--restore`)
+- `agentmgr claude --resume <id>` (`--continue`)
+- `agentmgr codex resume <id>` (`resume --last`)
 
-## MCP-инструменты
+Ignore the `codex --remote unix://… resume …` hint on exit: that socket no longer exists. Use `agentmgr codex resume <id>` instead. Run only one controller because the manager uses a single event acknowledgment cursor.
 
-`start_session`, `list_sessions`, `get_session`, `send_message`, `answer_question`, `resolve_permission`,
-`interrupt_run`, `close_session`, `get_result`, `get_events`, `list_hosts`, `get_quota`. Все команды с побочными эффектами
-идемпотентны по `command_id` (повтор → прежний исход, другой payload → `command_conflict`).
-Ответ на закрытый/чужой/устаревший вопрос → `question_closed`; ответ и отзыв вопроса воркером решаются
-одной атомарной транзакцией SQLite.
+## MCP tools
 
-**Передача истории терминала воркеру.** Завершите исходный процесс, затем вызовите
-`start_session` на том же хосте, под тем же пользователем и в том же каталоге:
+`start_session`, `list_sessions`, `get_session`, `send_message`, `answer_question`, `resolve_permission`, `interrupt_run`, `close_session`, `get_result`, `get_events`, `list_hosts`, `get_quota`.
+
+Commands with side effects are idempotent by `command_id`. Retrying returns the original outcome; changing the payload yields `command_conflict`. Answering a closed, stale or unrelated question returns `question_closed`. SQLite resolves races between answering a question and the worker withdrawing it in a single atomic transaction.
+
+### Hand off a terminal session to a worker
+
+Stop the original process first. Call `start_session` on the same host, as the same user and in the same directory:
 
 ```json
 {
@@ -133,96 +112,93 @@ agentmgr codex [аргументы codex]
   "host": "local",
   "cwd": "/home/user/project",
   "resume_session_id": "bf93b17c-f870-4822-a59e-fdb58daaa208",
-  "prompt": "Прочитай историю и скажи, на чём мы остановились."
+  "prompt": "Read the history and tell me where we left off."
 }
 ```
 
-`resume_session_id` — полный нативный UUID из CLI или `native_session_id` прежнего
-воркера, не `ses_…`. Claude и OMP используют `--resume`, Codex — `thread/resume`
-и временный MCP `agentmgr_worker` для связи с управляющим. Cline и Hermes этот
-параметр не принимают. Без него запускается новая сессия.
-Обновите MCP, менеджер и supervisor перед использованием. Новый `session_id`
-и `run_id` подтверждают приём команды, а не восстановление: дождитесь `session.ready`
-с исходным UUID или ошибки запуска. Старые события agentmgr не переигрываются.
-Supervisor блокирует повторный захват известного ему UUID, но не видит отдельный
-терминал. Перед возвращением в терминал вызовите `close_session` и дождитесь
-`session.exited`. Для продолжения открытого воркера используйте `send_message`.
+Use the full native UUID from the CLI or a previous worker's `native_session_id`, not an agentmgr `ses_…` ID. Claude and OMP use `--resume`. Codex uses `thread/resume` and a temporary `agentmgr_worker` MCP server to contact the controller. Cline and Hermes do not accept `resume_session_id`. Omit it to start a new session.
 
-**Статистика сессий.** `list_sessions` и `get_session` показывают у каждой сессии поле `usage`: текущую
-модель, токены всего и по моделям (вход без кэша, выход, чтение и запись кэша, рассуждения) и субагентов
-(тип, модель, статус, токены). Токены субагентов входят в итог; у субагентов OMP известен только их общий
-итог. Данные берутся из протокола агента (Claude — `modelUsage` и события задач; OMP — `message_end` и прогресс
-инструмента `task`; Codex — `thread/tokenUsage/updated` и `subAgentActivity`; Hermes — `usage` ответа
-ACP `session/prompt`; Cline токены по ACP не сообщает). Супервизор отправляет снимок
-не чаще раза в 5 с и перед концом run; менеджер хранит последний снимок, в журнал событий он не попадает.
-Стоимость не считается.
+Update the MCP server, manager and supervisor first. New `session_id` and `run_id` values confirm acceptance, **not successful recovery**. Wait for `session.ready` with the original UUID or a startup error. Prior agentmgr events are not replayed. The supervisor prevents duplicate use of UUIDs it knows about, but cannot detect a separate terminal. Before returning to the terminal, call `close_session` and wait for `session.exited`. To continue with an open worker, use `send_message`.
 
-**Квота подписок.** `get_quota` опрашивает каждый хост: `omp usage --json` (все аккаунты, с которыми
-залогинен OMP) и `account/rateLimits/read` короткоживущего `codex app-server` (логин Codex CLI). Для каждого
-окна — процент использования и время сброса. Email, идентификаторы аккаунтов и тексты ошибок авторизации
-отбрасываются. Квоту подписки Claude Code вне OMP программно получить нельзя.
+### Session usage
 
-## Как устроено
+`list_sessions` and `get_session` return `usage`: the current model, total tokens and per-model counts (uncached input, output, cache reads and writes, reasoning), plus subagent type, model, status and tokens. Totals include subagents. OMP reports only an aggregate token count for each subagent.
 
-- **Вопросы.** OMP-воркер получает host-tool `ask_controller` (RPC `set_host_tools`); Codex-воркер —
-  dynamic tool `ask_controller` (`thread/start{dynamicTools}`, нужен `experimentalApi`); Claude-воркер —
-  MCP-инструмент `ask_controller` из `agentmgr worker-tools`; Hermes-воркер — он же, переданный в ACP
-  `session/new{mcpServers}`. У Cline вопросов нет (сессионные MCP-серверы он игнорирует): вопрос — последнее
-  сообщение хода. Собственный `request_user_input` Codex
-  тоже становится вопросом. Интерактивные UI-запросы OMP
-  (`select/input/editor` → вопрос, `confirm` → разрешение) тоже доставляются.
-- **Разрешения.** Claude: штатный хук `PermissionRequest`; Codex: запросы `item/commandExecution|fileChange|
-  permissions/requestApproval` и `mcpServer/elicitation/request`; OMP: `confirm`; Cline и Hermes: ACP
-  `session/request_permission` (выбирается только `allow_once`/`reject_once`, никогда «always»). Всё это →
-  `permission.required`; решение принимает только управляющий агент (`resolve_permission`).
-  Политику прав (что вообще спрашивать) задаёт конфиг самого агента в проекте/`~/.codex`/`.claude`.
-  По умолчанию ответ разовый. Если Claude предложил `options`, после явного согласия пользователя
-  на конкретное изменение и место сохранения передайте `allow: true` и `option` с ID из этого запроса.
-  Claude сам применит выбранное правило. При отказе `option` недопустим.
-  Без `claude_permission_mode` используется режим `claude -p`, который может отличаться от терминала.
-  Чтобы выбрать тот же режим, укажите, например, `"claude_permission_mode": "auto"` в конфиге
-  на хосте воркера. Это включает штатную автоматическую оценку Claude для новых воркеров на этом хосте.
-  Также доступны `manual`, `acceptEdits`, `plan`, `dontAsk` (при поддержке установленным CLI).
-  Если хук отключён политикой Claude, запросы через него не поступают.
-  Внимание: если в `~/.codex/config.toml` стоит `approvals_reviewer = "auto_review"`, Codex одобряет
-  запросы своим ревьюером и они до управляющего не доходят; чтобы их получать, задайте в конфиге
-  agentmgr `"codex_args": ["-c", "approvals_reviewer=\"user\""]`.
-- **Конец выполнения.** OMP: `prompt_result{status, sessionSettled:true}` (учитывает продолжения и
-  подагентов). Claude: кадр `result`. Codex: `turn/completed`; сообщения в очереди (`send_message` во время хода)
-  запускают следующий ход того же выполнения, поэтому выполнение завершается один раз. Cline и Hermes: ответ
-  на `session/prompt` со `stopReason`, очередь — как у Codex. `task.completed` — только по явному `report_task_complete`;
-  иначе итог поручения `unknown`.
-- **Сбои.** supervisor видит выход процесса (`agent.crashed` + `run.failed`, exit code/signal);
-  watchdog (отдельная горутина, только таймстемпы): `session.start_failed` по startup-deadline,
-  `run.stalled` (подозрение) по отсутствию прогресса — ожидание ввода таймер не запускает, активный
-  инструмент имеет отдельный deadline; `agent.unresponsive` по probe (OMP `get_state`, Codex `thread/read`).
-  Потеря связи с хостом → `agent.unreachable` (состояние процессов неизвестно), после
-  переподключения — сверка snapshot → `agent.recovered` либо `agent.crashed{supervisor_restarted}`.
-- **Доставка.** Событие сначала пишется в SQLite, потом уходит в SSE. Receiver: значимые события —
-  сообщение с `attribution: "agent"` (`followUp` + `triggerTurn`: idle — новый ход, busy — после
-  текущего), служебные (`session.starting`, `run.started`, `session.ready`, `*.resolved`) — только ack.
-  Ack — после появления события в истории сессии, префиксом; replay распознаётся по `event_id`.
-  Пропуск истории → `stream.gap` со snapshot. Недоступность менеджера > 45 s → одно локальное
-  сообщение и одно — о восстановлении.
+| Agent | Source |
+| --- | --- |
+| Claude | `modelUsage` and task events |
+| OMP | `message_end` and `task` progress |
+| Codex | `thread/tokenUsage/updated`, `subAgentActivity` |
+| Hermes | `usage` in the ACP `session/prompt` response |
+| Cline | No token counts over ACP |
 
-## Ограничения прототипа
+The supervisor sends a snapshot at most once every five seconds and before a run ends. The manager keeps only the latest snapshot, outside the event log. It does not calculate costs.
 
-- Один управляющий: любой, кто подключён к сокету менеджера, — управляющий (доступ = права 0600).
-- Локальный supervisor встроен в менеджер: **рестарт менеджера завершает локальных воркеров** (о них
-  приходит честный `agent.crashed{supervisor_restarted}`). Воркеры на удалённых хостах рестарт менеджера переживают.
-  Рестарт supervisor'а завершает его воркеров (`KillMode=control-group`).
-- Журнал supervisor'а в памяти: события хоста, не подтверждённые менеджером, теряются при рестарте
-  supervisor'а (вместе с воркерами).
-- Codex: если процесс `codex app-server` убит `kill -9`, запущенная им в песочнице команда может
-  доработать сама (она в своей сессии); штатное закрытие такого не оставляет.
-- Claude: `probe` не поддерживается (зависание определяется только по deadline фазы), `steer` — нет.
-- Cline и Hermes (ACP): `probe` и `steer` не поддерживаются; у Cline нет вопросов, `report_task_complete`
-  и учёта токенов; Hermes сам отказывает в разрешении через 60 с, а вопрос ждёт не дольше 300 с.
-  Подробности и проверенные версии — [docs/acp-workers.md](docs/acp-workers.md).
-- Удалённые хосты: только Linux с `systemd --user`. Новый хост подключается без рестарта менеджера,
-  удалённый или изменённый — после рестарта.
+### Subscription quotas
 
-## Разработка
+`get_quota` queries each host via `omp usage --json` for all signed-in OMP accounts and `account/rateLimits/read` on a short-lived `codex app-server` for the Codex CLI account. It reports the percentage used and reset time for each window, discarding email addresses, account IDs and authentication error text. Claude Code subscription quotas are not available programmatically outside OMP.
+
+## How it works
+
+### Questions
+
+Workers can ask the controller questions via `ask_controller`:
+
+- OMP: host tool registered via RPC `set_host_tools`. Interactive `select/input/editor` requests become questions; `confirm` becomes a permission request.
+- Codex: dynamic tool in `thread/start{dynamicTools}`, requiring `experimentalApi`. Native `request_user_input` also becomes a question.
+- Claude: MCP tool from `agentmgr worker-tools`. Hermes receives the same tool via ACP `session/new{mcpServers}`.
+- Cline ignores session MCP servers. It can only leave a question in the final message of a turn.
+
+### Permissions
+
+The agent's own settings (project configuration, `~/.codex` or `.claude`) determine when it asks. agentmgr forwards these requests as `permission.required`. Only the controller can respond with `resolve_permission`.
+
+- Claude: native `PermissionRequest` hook. If Claude policy disables it, no requests arrive through it.
+- Codex: `item/commandExecution/requestApproval`, `item/fileChange/requestApproval`, `item/permissions/requestApproval`, `mcpServer/elicitation/request`.
+- OMP: `confirm`.
+- Cline and Hermes: ACP `session/request_permission`, using only `allow_once` or `reject_once`, never persistent approvals.
+
+Approvals apply once by default. If Claude supplies `options`, get explicit user consent for the exact rule and where to save it before passing `allow: true` and an `option` ID from that request. Claude applies the rule. Never send `option` with a denial.
+
+Without `claude_permission_mode`, workers use the `claude -p` default, which may differ from the terminal. Set `"claude_permission_mode": "auto"` in the agentmgr configuration **on the worker host** to enable Claude's native automatic review for new workers there. Other modes are `manual`, `acceptEdits`, `plan` and `dontAsk`, subject to CLI support.
+
+With `approvals_reviewer = "auto_review"` in `~/.codex/config.toml`, Codex reviews requests itself. To forward them to the controller, set this in the agentmgr configuration:
+
+```json
+{"codex_args": ["-c", "approvals_reviewer=\"user\""]}
+```
+
+### Completion
+
+OMP reports `prompt_result{status, sessionSettled:true}` after continuations and subagents settle. Claude sends a `result` frame. Codex sends `turn/completed`. Cline and Hermes return `stopReason` in the `session/prompt` response. For Codex, Cline and Hermes, messages queued with `send_message` during a turn start another turn in the same run, so the run finishes only once. Only an explicit `report_task_complete` produces `task.completed`. Otherwise the task outcome is `unknown`.
+
+### Failures
+
+The supervisor detects process exits (`agent.crashed` and `run.failed` with the exit code or signal). A watchdog runs in a separate goroutine and tracks timestamps:
+
+- `session.start_failed`: startup exceeded its deadline.
+- `run.stalled`: suspected lack of progress. Waiting for input does not start the timer. Active tools have their own deadline.
+- `agent.unresponsive`: a probe failed (OMP `get_state` or Codex `thread/read`).
+
+Losing the host connection produces `agent.unreachable`, not a crash report: the process state is unknown. On reconnect, the manager checks the snapshot and reports `agent.recovered` or `agent.crashed{supervisor_restarted}`.
+
+### Event delivery
+
+Events go to SQLite before streaming over SSE. The OMP receiver delivers actionable events as messages with `attribution: "agent"` via `followUp` and `triggerTurn`, immediately if idle or after the current turn. It only acknowledges housekeeping events (`session.starting`, `run.started`, `session.ready`, `*.resolved`).
+
+The receiver acknowledges a continuous sequence after delivery appears in session history. It recognizes replays by `event_id`. Missing history produces `stream.gap` with a snapshot. If the manager is unavailable for more than 45 seconds, the receiver sends one local notice and another when it reconnects.
+
+## Limitations
+
+- Anyone with access to the manager socket (mode `0600`) can act as the single controller.
+- **Restarting the manager stops local workers** because the local supervisor is built in. They report `agent.crashed{supervisor_restarted}`. Remote workers survive. Restarting a supervisor stops its own workers (`KillMode=control-group`).
+- The supervisor log lives in memory. Restarting the supervisor loses events the manager has not acknowledged.
+- Killing `codex app-server` with `kill -9` can leave a sandboxed command running in its own session. Normal shutdown does not.
+- Claude supports neither `probe` nor `steer`. Only phase deadlines detect stalls.
+- Cline and Hermes lack `probe` and `steer`. Cline also lacks structured questions, `report_task_complete` and token accounting. Hermes denies permissions after 60 seconds and waits at most 300 seconds for answers. See [ACP workers and tested versions](docs/acp-workers.md).
+- Remote hosts require Linux with `systemd --user`. Adding a host takes effect immediately; changing or removing one requires a manager restart.
+
+## Development
 
 ```bash
 make test   # go test -race ./... + bun test (receiver)
