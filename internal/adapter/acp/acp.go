@@ -31,6 +31,7 @@ const (
 	// OpenCode's extension for subagent (child session) activity.
 	childUpdatesMeta   = "opencode/child-session-updates"
 	childUpdateMethod  = "opencode/session/child_update"
+	steerTimeout       = 10 * time.Second
 	backgroundJoinText = "[agentmgr] Your background subagents have finished. Continue with their results and end with your final answer for this task."
 )
 
@@ -342,7 +343,10 @@ func (w *worker) Send(ctx context.Context, text string, d protocol.DeliveryPolic
 		}
 		sid := w.sessionID
 		w.mu.Unlock()
-		injected, err := w.steer(ctx, sid, text)
+		// Bounded: Interrupt waits for sendMu.
+		sctx, cancel := context.WithTimeout(ctx, steerTimeout)
+		injected, err := w.steer(sctx, sid, text)
+		cancel()
 		if err != nil {
 			return err
 		}
@@ -814,11 +818,13 @@ func (w *worker) turnDone(m rpcMessage) {
 	if kind == adapter.RunCompleted && !interrupted && len(w.children) > 0 {
 		// The agent's subagents keep working after the turn: the run goes on
 		// until they finish (see childUpdate); follow-ups wait with it.
+		// Requests still open come from those subagents (they reach the
+		// client with the root session's id and outlive the parent's turn):
+		// they stay open for the controller.
 		w.awaiting = true
 		w.queue = queued
+		w.perms, w.elicits = stale, staleElicits
 		w.mu.Unlock()
-		w.closePerms(stale)
-		w.closeElicits(staleElicits)
 		w.progress(true)
 		return
 	}
@@ -858,7 +864,10 @@ func (w *worker) recordUsage(u usage) {
 	}
 	total := u.Total
 	if total == 0 {
-		total = u.Input + u.Output + u.Thought + u.CachedRead + u.CachedWrite
+		total = u.Input + u.Output + u.Thought
+		if w.prof.UsageInputExcludesCache {
+			total += u.CachedRead + u.CachedWrite // otherwise inside Input already
+		}
 	}
 	input := u.Input
 	if !w.prof.UsageInputExcludesCache {

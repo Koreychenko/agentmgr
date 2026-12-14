@@ -125,6 +125,27 @@ func fakeAgent() {
 			mu.Lock()
 			steerable = false
 			mu.Unlock()
+		case strings.Contains(text, "NOTOTAL"):
+			chunk(sid, "counted")
+			result["usage"] = map[string]any{"inputTokens": 100, "cachedReadTokens": 20, "outputTokens": 10}
+		case strings.Contains(text, "CHILDPERM"):
+			cu := func(status string) {
+				out(map[string]any{"jsonrpc": "2.0", "method": "opencode/session/child_update", "params": map[string]any{
+					"rootSessionId": sid, "childSessionId": "ses_child", "type": "status", "status": status}})
+			}
+			cu("running")
+			go func() {
+				// The subagent asks just before the parent's turn ends and
+				// finishes once it has its answer.
+				r := ask("session/request_permission", map[string]any{"sessionId": sid,
+					"_meta":    map[string]any{"opencode/child-session": map[string]any{"sessionId": "ses_child"}},
+					"toolCall": map[string]any{"toolCallId": "c1", "title": "touch", "kind": "execute"},
+					"options":  []map[string]any{{"optionId": "once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "reject", "name": "Reject", "kind": "reject_once"}}})
+				chunk(sid, "child got "+string(r))
+				cu("completed")
+			}()
+			time.Sleep(100 * time.Millisecond)
+			chunk(sid, "parent done")
 		case strings.Contains(text, "USAGE"):
 			chunk(sid, "counted")
 			result["usage"] = map[string]any{"inputTokens": 100, "cachedReadTokens": 20, "outputTokens": 10, "totalTokens": 130}

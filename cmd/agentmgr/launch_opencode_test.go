@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
@@ -147,5 +149,17 @@ func TestWithoutEnv(t *testing.T) {
 	got := withoutEnv([]string{"A=1", "OPENCODE_PASSWORD=x", "B=2=3", "OPENCODE_CONFIG_CONTENT={}"}, "OPENCODE_PASSWORD", "OPENCODE_CONFIG_CONTENT")
 	if !reflect.DeepEqual(got, []string{"A=1", "B=2=3"}) {
 		t.Fatal(got)
+	}
+}
+
+func TestExitCodeOfASignalledChild(t *testing.T) {
+	err := exec.Command("sh", "-c", "kill -TERM $$").Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exitCode(exit) != 143 {
+		t.Fatalf("%v -> %d", err, exitCode(exit))
+	}
+	err = exec.Command("sh", "-c", "exit 3").Run()
+	if !errors.As(err, &exit) || exitCode(exit) != 3 {
+		t.Fatal(err)
 	}
 }

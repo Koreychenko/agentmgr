@@ -86,6 +86,14 @@ type fakeOpenCode struct {
 	parents map[string]string
 	prompts []prompt
 	missing map[string]bool
+	// fail answers this many prompt POSTs with HTTP 500 (after storing them).
+	fail int
+	// beforeReply runs after a prompt is stored, before the answer.
+	beforeReply func(p prompt)
+	inbox       map[string]string // pending message id -> session
+	deletes     []string
+	kick        chan struct{} // closes the open event stream
+	types       []string      // the types filter of the last event subscription
 }
 
 type prompt struct {
@@ -97,7 +105,8 @@ type prompt struct {
 }
 
 func newFakeOpenCode(t *testing.T) *fakeOpenCode {
-	f := &fakeOpenCode{t: t, events: make(chan string, 64), parents: map[string]string{}, missing: map[string]bool{}}
+	f := &fakeOpenCode{t: t, events: make(chan string, 64), parents: map[string]string{}, missing: map[string]bool{},
+		inbox: map[string]string{}, kick: make(chan struct{}, 1)}
 	mux := http.NewServeMux()
 	auth := func(h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -109,12 +118,17 @@ func newFakeOpenCode(t *testing.T) *fakeOpenCode {
 		}
 	}
 	mux.HandleFunc("GET /api/event", auth(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.types = r.URL.Query()["types"]
+		f.mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, "data: {\"id\":\"evt_0\",\"type\":\"server.connected\",\"data\":{}}\n\n: heartbeat\n\n")
 		w.(http.Flusher).Flush()
 		for {
 			select {
 			case <-r.Context().Done():
+				return
+			case <-f.kick:
 				return
 			case ev := <-f.events:
 				fmt.Fprintf(w, "data: %s\n\n", ev)
@@ -152,14 +166,50 @@ func newFakeOpenCode(t *testing.T) *fakeOpenCode {
 		gone := f.missing[p.Session]
 		if !gone {
 			f.prompts = append(f.prompts, p)
+			f.inbox[p.ID] = p.Session
 		}
+		failNow := f.fail > 0
+		if failNow {
+			f.fail--
+		}
+		before := f.beforeReply
 		f.mu.Unlock()
 		if gone {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = io.WriteString(w, `{"_tag":"SessionNotFoundError"}`)
 			return
 		}
+		if before != nil {
+			before(p)
+		}
+		if failNow {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"id": p.ID}})
+	}))
+	mux.HandleFunc("GET /api/session/{id}/inbox", auth(func(w http.ResponseWriter, r *http.Request) {
+		var data []any
+		f.mu.Lock()
+		for id, sess := range f.inbox {
+			if sess == r.PathValue("id") {
+				data = append(data, map[string]any{"id": id})
+			}
+		}
+		f.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	mux.HandleFunc("DELETE /api/session/{id}/inbox/{msg}", auth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("msg")
+		f.mu.Lock()
+		f.deletes = append(f.deletes, id)
+		_, pending := f.inbox[id]
+		delete(f.inbox, id)
+		f.mu.Unlock()
+		if pending {
+			f.emit("session.inbox.cancelled", map[string]any{"sessionID": r.PathValue("id"), "inboxID": id})
+		}
+		w.WriteHeader(http.StatusNoContent)
 	}))
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
@@ -169,6 +219,14 @@ func newFakeOpenCode(t *testing.T) *fakeOpenCode {
 func (f *fakeOpenCode) emit(typ string, data map[string]any) {
 	b, _ := json.Marshal(map[string]any{"id": "evt_x", "type": typ, "data": data})
 	f.events <- string(b)
+}
+
+// deliverMsg imitates OpenCode delivering a queued message.
+func (f *fakeOpenCode) deliverMsg(session, id string) {
+	f.mu.Lock()
+	delete(f.inbox, id)
+	f.mu.Unlock()
+	f.emit("session.inbox.delivered", map[string]any{"sessionID": session, "inboxID": id})
 }
 
 func (f *fakeOpenCode) created(id, parent string) {
@@ -267,7 +325,7 @@ func TestDeliversQueuedIntoTheUsersSession(t *testing.T) {
 	if oc.promptCount() != 1 {
 		t.Fatal("sent a second message before the first was delivered")
 	}
-	oc.emit("session.inbox.delivered", map[string]any{"sessionID": "ses_root", "inboxID": p.ID})
+	oc.deliverMsg("ses_root", p.ID)
 	p2 := oc.waitPrompts(2)[1]
 	if !strings.Contains(p2.Text, "second?") || !strings.Contains(p2.Text, "fourth?") || p2.ID <= p.ID {
 		t.Fatalf("second batch %+v (first id %s)", p2, p.ID)
@@ -311,7 +369,7 @@ func TestWakesTheSessionAfterAnInterrupt(t *testing.T) {
 		t.Fatalf("re-sent %+v, want the same message %+v", again, p)
 	}
 	// Once delivered, an interrupt does not re-send it.
-	oc.emit("session.inbox.delivered", map[string]any{"sessionID": "ses_a", "inboxID": p.ID})
+	oc.deliverMsg("ses_a", p.ID)
 	oc.emit("session.execution.interrupted", map[string]any{"sessionID": "ses_a"})
 	time.Sleep(800 * time.Millisecond)
 	if oc.promptCount() != 2 {
@@ -362,4 +420,131 @@ func TestNewMessageIDAscends(t *testing.T) {
 	if NewPassword() == NewPassword() || len(NewPassword()) < 40 {
 		t.Fatal("weak password")
 	}
+}
+
+// OpenCode can deliver a message to an idle session before the POST that
+// queued it has been answered; the bridge must still see it as delivered.
+func TestDeliveredBeforeThePostIsAnswered(t *testing.T) {
+	oc, m, _ := start(t, "ses_a")
+	delivered := make(chan struct{})
+	oc.beforeReply = func(p prompt) {
+		oc.deliverMsg(p.Session, p.ID)
+		time.Sleep(100 * time.Millisecond) // the event is read before the answer
+		select {
+		case <-delivered:
+		default:
+			close(delivered)
+		}
+	}
+	m.events <- question(1, "one")
+	oc.waitPrompts(1)
+	<-delivered
+	m.events <- question(2, "two")
+	if p := oc.waitPrompts(2)[1]; !strings.Contains(p.Text, "two") {
+		t.Fatalf("second prompt %+v", p)
+	}
+	eventually(t, "ack 2", func() bool { return m.lastAck() == 2 })
+}
+
+// A failed POST is retried with the same id (OpenCode may have stored it),
+// and bookkeeping events do not acknowledge past it meanwhile.
+func TestFailedPostKeepsItsIDAndHoldsAcks(t *testing.T) {
+	oc, m, _ := start(t, "ses_a")
+	oc.fail = 3 // the bridge's three attempts of the first delivery
+	m.events <- question(1, "one")
+	oc.waitPrompts(3)
+	m.events <- protocol.Event{EventID: "evt_2", Sequence: 2, Type: protocol.EvSessionReady}
+	time.Sleep(200 * time.Millisecond)
+	if a := m.lastAck(); a != 0 {
+		t.Fatalf("acknowledged %d before OpenCode accepted the message", a)
+	}
+	b := oc.waitPrompts(3)
+	m.events <- question(3, "three") // wakes the bridge, which retries first
+	got := oc.waitPrompts(4)
+	if got[3].ID != b[0].ID || got[3].Text != b[0].Text {
+		t.Fatalf("retry %+v, want the same message as %+v", got[3], b[0])
+	}
+	eventually(t, "ack 2", func() bool { return m.lastAck() == 2 })
+	oc.deliverMsg("ses_a", got[3].ID)
+	if p := oc.waitPrompts(5)[4]; !strings.Contains(p.Text, "three") || p.ID == got[3].ID {
+		t.Fatalf("next prompt %+v", p)
+	}
+}
+
+// When the user moves to another session while a message is still queued in
+// the old one, it is withdrawn there and its events go to the new session.
+func TestMessageFollowsTheUserToAnotherSession(t *testing.T) {
+	oc, m, b := start(t, "ses_a")
+	m.events <- question(1, "follow me")
+	first := oc.waitPrompts(1)[0]
+	eventually(t, "ack", func() bool { return m.lastAck() == 1 })
+	oc.created("ses_b", "")
+	eventually(t, "retarget", func() bool { return b.Target() == "ses_b" })
+	p := oc.waitPrompts(2)[1]
+	if p.Session != "ses_b" || !strings.Contains(p.Text, "follow me") {
+		t.Fatalf("redelivered %+v", p)
+	}
+	oc.mu.Lock()
+	deletes := append([]string(nil), oc.deletes...)
+	oc.mu.Unlock()
+	if len(deletes) != 1 || deletes[0] != first.ID {
+		t.Fatalf("withdrawn %v", deletes)
+	}
+	// Already delivered in the old session: nothing is withdrawn or repeated.
+	oc.deliverMsg("ses_b", p.ID)
+	m.events <- question(2, "second")
+	p2 := oc.waitPrompts(3)[2]
+	oc.deliverMsg("ses_b", p2.ID)
+	oc.created("ses_c", "")
+	eventually(t, "retarget c", func() bool { return b.Target() == "ses_c" })
+	time.Sleep(200 * time.Millisecond)
+	if oc.promptCount() != 3 {
+		t.Fatal("re-sent a delivered message")
+	}
+}
+
+// After the event stream reconnects (OpenCode does not replay), a message
+// delivered meanwhile is found through the session's inbox.
+func TestReconnectRechecksTheQueuedMessage(t *testing.T) {
+	oc, m, _ := start(t, "ses_a")
+	m.events <- question(1, "one")
+	p := oc.waitPrompts(1)[0]
+	oc.mu.Lock()
+	delete(oc.inbox, p.ID) // delivered while the stream is down: no event
+	types := oc.types
+	oc.mu.Unlock()
+	if !slicesContain(types, "session.inbox.delivered") || slicesContain(types, "session.text.delta") {
+		t.Fatalf("subscribed to %v", types)
+	}
+	oc.kick <- struct{}{}
+	m.events <- question(2, "two")
+	if p2 := oc.waitPrompts(2)[1]; !strings.Contains(p2.Text, "two") {
+		t.Fatalf("second prompt %+v", p2)
+	}
+}
+
+func slicesContain(ss []string, s string) bool {
+	for _, x := range ss {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+// A bookkeeping event arriving while a batch is being posted is not
+// acknowledged before OpenCode accepted the batch.
+func TestNoAckWhileABatchIsInTransit(t *testing.T) {
+	oc, m, _ := start(t, "ses_a")
+	seen := make(chan int64, 1)
+	oc.beforeReply = func(p prompt) {
+		m.events <- protocol.Event{EventID: "evt_2", Sequence: 2, Type: protocol.EvSessionReady}
+		time.Sleep(200 * time.Millisecond)
+		seen <- m.lastAck()
+	}
+	m.events <- question(1, "one")
+	if a := <-seen; a != 0 {
+		t.Fatalf("acknowledged %d while the batch was in transit", a)
+	}
+	eventually(t, "ack 2", func() bool { return m.lastAck() == 2 })
 }

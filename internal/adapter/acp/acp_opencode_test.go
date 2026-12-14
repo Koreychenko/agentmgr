@@ -303,3 +303,36 @@ func TestResumeNativeSession(t *testing.T) {
 		t.Fatalf("agent without resume: %v", err)
 	}
 }
+
+func TestUsageTotalWithoutAReportedTotal(t *testing.T) {
+	// Cumulative agents (Hermes) count cached reads inside the input.
+	h := mustLaunch(t, Profile{UsageCumulative: true}, "", "NOTOTAL")
+	if u := h.next(adapter.UsageUpdated).Usage.Total; u.Total != 110 || u.Input != 80 {
+		t.Fatalf("cumulative %+v", u)
+	}
+	h2 := mustLaunch(t, ocProfile, "oc", "NOTOTAL")
+	if u := h2.next(adapter.UsageUpdated).Usage.Total; u.Total != 130 || u.Input != 100 {
+		t.Fatalf("input without cache %+v", u)
+	}
+}
+
+func TestSubagentRequestOutlivesTheParentsTurn(t *testing.T) {
+	h := mustLaunch(t, ocProfile, "oc", "CHILDPERM")
+	ev := h.next(adapter.Permission)
+	time.Sleep(300 * time.Millisecond) // the parent's turn has ended meanwhile
+	h.w.mu.Lock()
+	awaiting := h.w.awaiting
+	h.w.mu.Unlock()
+	if !awaiting {
+		t.Fatal("the run did not wait for the subagent")
+	}
+	if err := ev.Respond(adapter.Reply{Allow: true}); err != nil {
+		t.Fatalf("the subagent's request was closed with the parent's turn: %v", err)
+	}
+	done := h.next(adapter.RunCompleted, adapter.RunFailed, adapter.RunCancelled, adapter.PermissionCancelled)
+	// (The fake sends no messageId, so the subagent's text and the joined
+	// turn's reply are one message here.)
+	if done.Kind != adapter.RunCompleted || !strings.Contains(done.Text, `"optionId":"once"`) || !strings.Contains(done.Text, "echo:"+backgroundJoinText) {
+		t.Fatalf("run end %+v", done)
+	}
+}

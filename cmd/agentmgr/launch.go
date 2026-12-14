@@ -361,17 +361,32 @@ func launchOpenCode(ctx context.Context, cfg config.Config, args []string) error
 	}
 	bctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	bridgeErr := make(chan error, 1)
 	go func() {
-		if err := b.Run(bctx); err != nil && bctx.Err() == nil {
+		err := b.Run(bctx)
+		if err != nil && bctx.Err() == nil {
 			log.Error("event bridge stopped", "err", err)
+			bridgeErr <- err
 		}
 	}()
 
-	// The TUI owns the terminal; Ctrl-C and friends are its business.
-	signal.Ignore(syscall.SIGINT, syscall.SIGQUIT)
+	// The TUI owns the terminal; Ctrl-C and friends are its business. They
+	// are caught (not ignored, which the TUI would inherit) and dropped.
+	quiet := make(chan os.Signal, 1)
+	signal.Notify(quiet, syscall.SIGINT, syscall.SIGQUIT)
+	defer signal.Stop(quiet)
+	go func() {
+		for range quiet {
+		}
+	}()
 	tui := exec.Command(cfg.OpenCodeBinary, tuiArgs...)
 	tui.Stdin, tui.Stdout, tui.Stderr = os.Stdin, os.Stdout, os.Stderr
-	tui.Env = env                                                      // the password, but not the agentmgr config: the TUI's own settings stay the user's
+	// The password, and the user's own OPENCODE_CONFIG_CONTENT, but not the
+	// controller's additions, which only the server needs.
+	tui.Env = env
+	if v, ok := os.LookupEnv("OPENCODE_CONFIG_CONTENT"); ok {
+		tui.Env = append(tui.Env, "OPENCODE_CONFIG_CONTENT="+v)
+	}
 	tui.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM} // its server goes with agentmgr
 	// A closed terminal or a SIGTERM to agentmgr ends the TUI, and then the server below.
 	sigs := make(chan os.Signal, 1)
@@ -386,12 +401,28 @@ func launchOpenCode(ctx context.Context, cfg config.Config, args []string) error
 		err = tui.Wait()
 	}
 	cancel()
+	select {
+	case berr := <-bridgeErr:
+		// Shown once the TUI no longer owns the terminal.
+		fmt.Fprintf(os.Stderr, "agentmgr: background events stopped reaching this OpenCode session: %v (see %s)\n", berr, logFile.Name())
+	default:
+	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		stopServer()
-		os.Exit(exit.ExitCode())
+		logFile.Close()
+		os.Exit(exitCode(exit))
 	}
 	return err
+}
+
+// exitCode is the shell's exit status for a finished child: 128+signal when
+// a signal ended it.
+func exitCode(e *exec.ExitError) int {
+	if ws, ok := e.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return 128 + int(ws.Signal())
+	}
+	return e.ExitCode()
 }
 
 // openCodeTUIArgs checks the arguments for `agentmgr opencode` and returns the

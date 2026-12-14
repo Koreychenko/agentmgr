@@ -59,14 +59,30 @@ type Bridge struct {
 	// HTTP is the client for the server (default: a plain client).
 	HTTP *http.Client
 
-	mu       sync.Mutex
-	target   string          // session events are delivered to
-	roots    map[string]bool // session id -> is a root session (no parent)
-	inflight string          // message id queued in OpenCode, not delivered yet
-	pending  map[string]any  // its request body, re-sent (same id) to wake the session
-	queue    []item          // events waiting for delivery, in sequence order
-	ackSeq   int64           // bookkeeping events after the queue's last item
-	wake     chan struct{}
+	mu        sync.Mutex
+	target    string             // session events are delivered to
+	roots     map[string]bool    // session id -> is a root session (no parent)
+	out       *outbox            // the message being posted or queued in OpenCode, not delivered yet
+	reclaim   map[string]*outbox // messages withdrawn from a session the user left, by message id
+	queue     []item             // events waiting for delivery, in sequence order
+	ackSeq    int64              // bookkeeping events after the queue's last item
+	connected bool               // the event stream has connected before
+	wake      chan struct{}
+}
+
+// outbox is one message to OpenCode. It is registered before it is posted,
+// so OpenCode's delivery event can never arrive before the bridge knows the
+// id, and it keeps its id across retries, so a retry after an unclear failure
+// (a timeout after OpenCode stored it) cannot duplicate it.
+type outbox struct {
+	id        string
+	target    string
+	body      map[string]any
+	batch     []item
+	ack       int64 // highest manager sequence covered, acknowledged once OpenCode accepted it
+	posted    bool  // OpenCode accepted the POST
+	delivered bool  // OpenCode delivered (or the user cancelled) it
+	moved     bool  // the user moved to another session before it was accepted
 }
 
 type item struct {
@@ -90,6 +106,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 	}
 	b.mu.Lock()
 	b.roots = map[string]bool{}
+	b.reclaim = map[string]*outbox{}
 	b.wake = make(chan struct{}, 1)
 	b.target = b.Session
 	b.mu.Unlock()
@@ -198,7 +215,10 @@ func (b *Bridge) events(ctx context.Context, connected chan struct{}) error {
 	once := sync.Once{}
 	failures := 0
 	for ctx.Err() == nil {
-		err := b.stream(ctx, func() { once.Do(func() { close(connected) }) })
+		err := b.stream(ctx, func() {
+			failures = 0
+			once.Do(func() { close(connected) })
+		})
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -217,7 +237,13 @@ func (b *Bridge) events(ctx context.Context, connected chan struct{}) error {
 }
 
 func (b *Bridge) stream(ctx context.Context, connected func()) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.URL+"/api/event", nil)
+	// Only the events the bridge uses: fewer events, and OpenCode's
+	// per-subscriber buffer cannot overflow with streamed output.
+	q := url.Values{}
+	for _, t := range observedEvents {
+		q.Add("types", t)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.URL+"/api/event?"+q.Encode(), nil)
 	if err != nil {
 		return err
 	}
@@ -243,6 +269,15 @@ func (b *Bridge) stream(ctx context.Context, connected func()) error {
 				if json.Unmarshal(data.Bytes(), &ev) == nil {
 					if ev.Type == "server.connected" {
 						connected()
+						b.mu.Lock()
+						again := b.connected
+						b.connected = true
+						b.mu.Unlock()
+						if again {
+							// OpenCode does not replay events missed while the
+							// stream was down: check the queued message.
+							go b.recheck(ctx)
+						}
 						b.signal()
 					}
 					b.observe(ctx, ev)
@@ -259,7 +294,13 @@ func (b *Bridge) stream(ctx context.Context, connected func()) error {
 	return io.EOF
 }
 
-// observe follows the user's session from the server's events.
+// observedEvents are the server events the bridge reads.
+var observedEvents = []string{"session.created", "session.forked", "session.viewed", "session.deleted",
+	"session.inbox.enqueued", "session.inbox.delivered", "session.inbox.cancelled",
+	"session.execution.interrupted", "session.execution.failed"}
+
+// observe follows the user's session and the queued message from the
+// server's events. Session lookups run off the stream's reader.
 func (b *Bridge) observe(ctx context.Context, ev serverEvent) {
 	var d struct {
 		SessionID string `json:"sessionID"`
@@ -273,99 +314,188 @@ func (b *Bridge) observe(ctx context.Context, ev serverEvent) {
 		} `json:"item"`
 	}
 	_ = json.Unmarshal(ev.Data, &d)
+	follow := func(why string) {
+		go func() {
+			if b.isRoot(ctx, d.SessionID) {
+				b.retarget(ctx, d.SessionID, why)
+			}
+		}()
+	}
 	switch ev.Type {
 	case "session.created":
 		b.mu.Lock()
 		b.roots[d.SessionID] = d.ParentID == ""
 		b.mu.Unlock()
 		if d.ParentID == "" {
-			b.retarget(d.SessionID, "created")
+			b.retarget(ctx, d.SessionID, "created")
 		}
 	case "session.forked": // a fork made in the TUI (e.g. --fork) is opened there
-		if b.isRoot(ctx, d.SessionID) {
-			b.retarget(d.SessionID, "forked")
-		}
+		follow("forked")
 	case "session.viewed":
-		if b.isRoot(ctx, d.SessionID) {
-			b.retarget(d.SessionID, "viewed")
-		}
+		follow("viewed")
 	case "session.inbox.enqueued":
 		if d.Item.Type != "user" || d.Item.Payload.Metadata[MetadataKey] != nil {
 			return // our own message, or not the user's
 		}
-		if b.isRoot(ctx, d.SessionID) {
-			b.retarget(d.SessionID, "prompted")
-		}
+		follow("prompted")
 	case "session.inbox.delivered", "session.inbox.cancelled":
-		// cancelled: the user removed the queued message in the TUI; that is
-		// their decision, the events are not offered again.
-		b.mu.Lock()
-		done := d.InboxID != "" && d.InboxID == b.inflight
-		if done {
-			b.inflight = ""
-		}
-		b.mu.Unlock()
-		if done {
-			if ev.Type == "session.inbox.cancelled" {
-				b.Log.Info("queued message cancelled in OpenCode", "message", d.InboxID)
-			}
-			b.signal()
-		}
+		b.settled(d.InboxID, ev.Type == "session.inbox.cancelled")
 	case "session.execution.interrupted", "session.execution.failed":
 		// OpenCode keeps queued input pending when a turn is interrupted or
 		// fails, until the session's next prompt. Posting the same message
 		// again (same id, so no duplicate) wakes the session to deliver it.
 		b.mu.Lock()
-		body, target := b.pending, b.target
-		wake := d.SessionID == target && b.inflight != "" && body != nil
+		o := b.out
+		wake := o != nil && o.posted && o.target == d.SessionID
 		b.mu.Unlock()
 		if wake {
-			go b.rewake(ctx, target, body)
+			go b.rewake(ctx, o)
 		}
 	case "session.deleted":
 		b.mu.Lock()
 		if b.target == d.SessionID {
-			b.target, b.inflight = "", ""
+			b.target = ""
+		}
+		if o := b.out; o != nil && o.target == d.SessionID && o.posted {
+			// Gone with its session: offered again in the next one.
+			b.out = nil
+			b.queue = append(append([]item{}, o.batch...), b.queue...)
 		}
 		b.mu.Unlock()
 	}
 }
 
-func (b *Bridge) retarget(id, why string) {
+// settled handles OpenCode's delivery or cancellation of a queued message.
+func (b *Bridge) settled(id string, cancelled bool) {
+	if id == "" {
+		return
+	}
+	b.mu.Lock()
+	if r := b.reclaim[id]; r != nil {
+		delete(b.reclaim, id)
+		if cancelled {
+			// Withdrawn by us from a session the user left: offered again.
+			b.queue = append(append([]item{}, r.batch...), b.queue...)
+		}
+		b.mu.Unlock()
+		b.signal()
+		return
+	}
+	o := b.out
+	if o == nil || o.id != id {
+		b.mu.Unlock()
+		return
+	}
+	o.delivered = true
+	b.out = nil
+	b.mu.Unlock()
+	if cancelled {
+		// The user removed it from the queue in the UI: their decision.
+		b.Log.Info("queued message cancelled in OpenCode", "message", id)
+	}
+	b.signal()
+}
+
+func (b *Bridge) retarget(ctx context.Context, id, why string) {
 	if id == "" {
 		return
 	}
 	b.mu.Lock()
 	changed := b.target != id
+	var withdraw *outbox
 	if changed {
 		b.target = id
-		b.inflight = "" // a message queued in another session waits there
+		if o := b.out; o != nil && o.target != id {
+			// Still queued in the session the user left: withdraw it there
+			// and deliver its events here instead.
+			b.out = nil
+			if o.posted {
+				b.reclaim[o.id] = o
+				withdraw = o
+			} else {
+				o.moved = true // deliver() withdraws it once its POST settles
+			}
+		}
 	}
 	b.mu.Unlock()
+	if withdraw != nil {
+		go b.withdraw(ctx, withdraw)
+	}
 	if changed {
 		b.Log.Info("delivering to session", "session", id, "because", why)
 		b.signal()
 	}
 }
 
+// withdraw cancels a queued message in its session. OpenCode answers with
+// session.inbox.cancelled if it was still queued (its events are then
+// requeued, see settled) and does nothing if it was delivered meanwhile.
+func (b *Bridge) withdraw(ctx context.Context, o *outbox) {
+	err := b.call(ctx, http.MethodDelete, "/api/session/"+url.PathEscape(o.target)+"/inbox/"+url.PathEscape(o.id), nil, nil)
+	if err == nil {
+		return
+	}
+	var se *StatusError
+	if errors.As(err, &se) && se.Status == http.StatusNotFound {
+		// The session is gone, and the message with it.
+		b.mu.Lock()
+		if b.reclaim[o.id] == o {
+			delete(b.reclaim, o.id)
+			b.queue = append(append([]item{}, o.batch...), b.queue...)
+		}
+		b.mu.Unlock()
+		b.signal()
+		return
+	}
+	b.Log.Warn("could not withdraw a queued message from the session left", "session", o.target, "message", o.id, "err", err)
+}
+
+// recheck runs after the event stream reconnected: a message OpenCode no
+// longer lists as pending was delivered (or cancelled) while the bridge was
+// not listening.
+func (b *Bridge) recheck(ctx context.Context) {
+	b.mu.Lock()
+	o := b.out
+	b.mu.Unlock()
+	if o == nil || !o.posted {
+		return
+	}
+	var pending []struct {
+		ID string `json:"id"`
+	}
+	if err := b.call(ctx, http.MethodGet, "/api/session/"+url.PathEscape(o.target)+"/inbox", nil, &pending); err != nil {
+		var se *StatusError
+		if !errors.As(err, &se) || se.Status != http.StatusNotFound {
+			b.Log.Warn("could not check the queued message after reconnecting", "err", err)
+			return
+		}
+	}
+	for _, p := range pending {
+		if p.ID == o.id {
+			return
+		}
+	}
+	b.settled(o.id, false)
+}
+
 // rewake re-posts the pending message after the session settled.
-func (b *Bridge) rewake(ctx context.Context, target string, body map[string]any) {
+func (b *Bridge) rewake(ctx context.Context, o *outbox) {
 	select {
 	case <-ctx.Done():
 		return
 	case <-time.After(500 * time.Millisecond):
 	}
 	b.mu.Lock()
-	still := b.target == target && b.inflight == body["id"]
+	still := b.out == o
 	b.mu.Unlock()
 	if !still {
 		return
 	}
-	if err := b.call(ctx, http.MethodPost, "/api/session/"+url.PathEscape(target)+"/prompt", body, nil); err != nil {
-		b.Log.Warn("could not wake the session for a queued message", "session", target, "err", err)
+	if err := b.call(ctx, http.MethodPost, "/api/session/"+url.PathEscape(o.target)+"/prompt", o.body, nil); err != nil {
+		b.Log.Warn("could not wake the session for a queued message", "session", o.target, "err", err)
 		return
 	}
-	b.Log.Info("woke the session for a queued message", "session", target, "message", body["id"])
+	b.Log.Info("woke the session for a queued message", "session", o.target, "message", o.id)
 }
 
 // isRoot reports whether a session has no parent (subagent sessions do).
@@ -393,43 +523,43 @@ func (b *Bridge) isRoot(ctx context.Context, id string) bool {
 }
 
 // deliver posts everything queued as one message, unless an earlier one has
-// not reached the agent yet (it then goes in the next batch).
+// not reached the agent yet (it then goes in the next batch). A message whose
+// POST failed is posted again with the same id first.
 func (b *Bridge) deliver(ctx context.Context) error {
 	b.mu.Lock()
-	if len(b.queue) == 0 {
-		b.mu.Unlock()
-		return nil
-	}
-	if b.target == "" {
-		b.mu.Unlock()
-		return errors.New("no OpenCode session yet")
-	}
-	if b.inflight != "" {
+	o := b.out
+	switch {
+	case o != nil && o.posted:
 		b.mu.Unlock()
 		return errors.New("an earlier message is still queued in OpenCode")
+	case o != nil: // a failed POST, retried as it was
+	case len(b.queue) == 0:
+		b.mu.Unlock()
+		return nil
+	case b.target == "":
+		b.mu.Unlock()
+		return errors.New("no OpenCode session yet")
+	default:
+		o = &outbox{id: NewMessageID(), target: b.target, batch: b.queue, ack: b.ackSeq}
+		b.queue, b.ackSeq = nil, 0
+		texts := make([]string, len(o.batch))
+		for i, it := range o.batch {
+			texts[i] = it.text
+			o.ack = max(o.ack, it.seq)
+		}
+		o.body = map[string]any{
+			"id":       o.id,
+			"text":     strings.Join(texts, "\n\n"),
+			"delivery": "queue",
+			"metadata": map[string]any{MetadataKey: map[string]any{"through_sequence": o.ack}},
+		}
+		b.out = o
 	}
-	target := b.target
-	batch := b.queue
-	b.queue = nil
-	ack := b.ackSeq
-	b.ackSeq = 0
 	b.mu.Unlock()
 
-	texts := make([]string, len(batch))
-	for i, it := range batch {
-		texts[i] = it.text
-		ack = max(ack, it.seq)
-	}
-	id := NewMessageID()
-	body := map[string]any{
-		"id":       id,
-		"text":     strings.Join(texts, "\n\n"),
-		"delivery": "queue",
-		"metadata": map[string]any{MetadataKey: map[string]any{"through_sequence": ack}},
-	}
 	var err error
 	for attempt := 0; attempt < 3; attempt++ { // the same id makes retries safe
-		if err = b.call(ctx, http.MethodPost, "/api/session/"+url.PathEscape(target)+"/prompt", body, nil); err == nil {
+		if err = b.call(ctx, http.MethodPost, "/api/session/"+url.PathEscape(o.target)+"/prompt", o.body, nil); err == nil {
 			break
 		}
 		var se *StatusError
@@ -437,29 +567,54 @@ func (b *Bridge) deliver(ctx context.Context) error {
 			break
 		}
 	}
+	b.mu.Lock()
+	if err != nil && o.delivered {
+		err = nil // OpenCode delivered it, so it was stored; the error was the answer's
+	}
 	if err != nil {
-		b.mu.Lock()
-		b.queue = append(batch, b.queue...)
-		b.ackSeq = max(b.ackSeq, ack)
 		var se *StatusError
-		if errors.As(err, &se) && se.Status == http.StatusNotFound && b.target == target {
-			b.target = "" // the session is gone; wait for the user's next one
+		gone := errors.As(err, &se) && se.Status == http.StatusNotFound
+		if b.out == o && (gone || o.moved) {
+			// The session is gone or was left: the events wait for the
+			// current one (a moved message may still have been stored; it
+			// is withdrawn below if so).
+			b.out = nil
+			b.queue = append(append([]item{}, o.batch...), b.queue...)
+			if gone && b.target == o.target {
+				b.target = ""
+			}
 		}
+		moved := o.moved && !gone
 		b.mu.Unlock()
+		if moved {
+			b.reclaimMoved(ctx, o)
+		}
 		return err
 	}
-	b.mu.Lock()
-	if b.target == target {
-		b.inflight, b.pending = id, body
+	o.posted = true
+	ack := o.ack
+	moved := o.moved && !o.delivered
+	if moved {
+		b.reclaim[o.id] = o
 	}
 	b.mu.Unlock()
-	b.Log.Info("delivered", "session", target, "message", id, "events", len(batch), "through", ack)
+	b.Log.Info("delivered", "session", o.target, "message", o.id, "events", len(o.batch), "through", ack)
 	if ack > 0 {
 		if err := b.Manager.Ack(ctx, ack); err != nil {
 			b.Log.Warn("ack failed", "sequence", ack, "err", err)
 		}
 	}
+	if moved {
+		go b.withdraw(ctx, o)
+	}
 	return nil
+}
+
+// reclaimMoved withdraws a message whose POST failed after the user moved to
+// another session, in case OpenCode stored it anyway; its events were
+// requeued already, so a cancellation needs no requeue.
+func (b *Bridge) reclaimMoved(ctx context.Context, o *outbox) {
+	_ = b.call(ctx, http.MethodDelete, "/api/session/"+url.PathEscape(o.target)+"/inbox/"+url.PathEscape(o.id), nil, nil)
 }
 
 func (b *Bridge) enqueue(it item) {
@@ -490,12 +645,18 @@ func (b *Bridge) follow(ctx context.Context) {
 				return nil
 			}
 			b.mu.Lock()
-			empty := len(b.queue) == 0
-			if !empty {
+			var later bool
+			switch {
+			case len(b.queue) > 0:
 				b.ackSeq = ev.Sequence // acknowledged together with the queued events
+				later = true
+			case b.out != nil && !b.out.posted:
+				// Not past a message OpenCode has not accepted yet.
+				b.out.ack = max(b.out.ack, ev.Sequence)
+				later = true
 			}
 			b.mu.Unlock()
-			if empty {
+			if !later {
 				return b.Manager.Ack(ctx, ev.Sequence)
 			}
 			return nil
