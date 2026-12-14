@@ -1,25 +1,27 @@
-# Воркеры Cline и Hermes (ACP)
+# Воркеры Cline, Hermes и OpenCode (ACP)
 
-`agent_type: "cline"` и `agent_type: "hermes"` запускают фоновые сессии через
+`agent_type: "cline"`, `agent_type: "hermes"` и `agent_type: "opencode"` запускают фоновые сессии через
 [Agent Client Protocol](https://agentclientprotocol.com) (ACP v1): agentmgr — ACP-клиент, агент — дочерний
 процесс, JSON-RPC 2.0 построчно по stdio. Общая часть — `internal/adapter/acp`, профили агентов —
-`internal/adapter/cline` и `internal/adapter/hermes`.
+`internal/adapter/cline`, `internal/adapter/hermes` и `internal/adapter/opencode`. OpenCode, в отличие от Cline и
+Hermes, может быть и управляющей сессией (`agentmgr opencode`, см. README и раздел [OpenCode](#opencode)).
 
-| | Cline | Hermes Agent |
-|---|---|---|
-| Команда | `cline --acp` (`cline_binary`, по умолчанию `cline`) | `hermes acp` (`hermes_binary`, по умолчанию `hermes`) |
-| Проверенная версия | cline 3.0.76 | hermes-agent 0.19.0 (+ `agent-client-protocol` 0.9.0, `mcp` 1.26.0) |
-| Запуск, текст, инструменты, результат | да | да |
-| Разрешения (`permission.required`) | да | да (опасные команды и правки файлов) |
-| Вопросы (`ask_controller`) | **нет** | да, MCP-инструмент из `agentmgr worker-tools` |
-| `report_task_complete` | **нет** | да |
-| Продолжение (`send_message`) | да, новый ход той же сессии | да |
-| Очередь сообщений во время хода | да (один run) | да (один run) |
-| `steer` | **нет** | **нет** |
-| Отмена (`interrupt_run`) | да | да |
-| Сбой провайдера → `run.failed` | да | да |
-| Учёт токенов (`usage`) | **нет** (ACP-поток Cline их не содержит) | да, кумулятивно за сессию |
-| `probe` | **нет** (в ACP нет ping) | **нет** |
+| | Cline | Hermes Agent | OpenCode |
+|---|---|---|---|
+| Команда | `cline --acp` (`cline_binary`, по умолчанию `cline`) | `hermes acp` (`hermes_binary`, по умолчанию `hermes`) | `opencode acp` (`opencode_binary`, по умолчанию `opencode`) |
+| Проверенная версия | cline 3.0.76 | hermes-agent 0.19.0 (+ `agent-client-protocol` 0.9.0, `mcp` 1.26.0) | OpenCode 2.5.1 (только 2.x) |
+| Запуск, текст, инструменты, результат | да | да | да |
+| Разрешения (`permission.required`) | да | да (опасные команды и правки файлов) | да, по правилам `permissions` OpenCode |
+| Вопросы (`ask_controller`) | **нет** | да, MCP-инструмент из `agentmgr worker-tools` | да: `worker-tools` (Code Mode) и собственный `question` OpenCode через `elicitation/create` |
+| `report_task_complete` | **нет** | да | да |
+| Продолжение (`send_message`) | да, новый ход той же сессии | да | да |
+| Очередь сообщений во время хода | да (один run) | да (один run) | да (один run) |
+| `steer` | **нет** | **нет** | да, `_session/steering` |
+| Отмена (`interrupt_run`) | да | да | да |
+| Сбой провайдера → `run.failed` | да | да | да, с именем ошибки и HTTP-статусом |
+| Учёт токенов (`usage`) | **нет** (ACP-поток Cline их не содержит) | да, кумулятивно за сессию | да, по ходам (agentmgr суммирует) |
+| Восстановление (`resume_session_id`) | **нет** | **нет** | да, `session/resume` по `ses_…` OpenCode |
+| `probe` | **нет** (в ACP нет ping) | **нет** | **нет** |
 
 Неподдерживаемые возможности объявлены в `capabilities` события `session.ready` (`unsupported`), `steer`
 возвращает `capability_unsupported`.
@@ -49,6 +51,19 @@ Hermes Agent (`https://hermes-agent.nousresearch.com/docs/` перенаправ
 [ACP internals](https://hermesagent.com/docs/developer-guide/acp-internals),
 [security / approvals](https://hermesagent.com/docs/user-guide/security),
 [переменные окружения](https://hermesagent.com/docs/reference/environment-variables).
+
+OpenCode (репозиторий [anomalyco/opencode](https://github.com/anomalyco/opencode), бывший `sst/opencode`):
+релиз [v2.5.1](https://github.com/anomalyco/opencode/releases/tag/v2.5.1) — последний стабильный на 2026-12-14
+(не prerelease, опубликован 2026-12-09); архив `opencode-linux-x64` сверен с `SHA256SUMS` и digest'ом
+ассета GitHub (`44fb9fb3…1def`), `gh attestation verify` — успешно. Документация — в том же теге,
+`services/site/src/docs/content/`: [CLI](https://github.com/anomalyco/opencode/blob/v2.5.1/services/site/src/docs/content/cli/commands.mdx),
+[конфигурация](https://github.com/anomalyco/opencode/blob/v2.5.1/services/site/src/docs/content/config.mdx),
+[разрешения](https://github.com/anomalyco/opencode/blob/v2.5.1/services/site/src/docs/content/permissions.mdx),
+[MCP-серверы](https://github.com/anomalyco/opencode/blob/v2.5.1/services/site/src/docs/content/mcp-servers.mdx),
+[инструкции](https://github.com/anomalyco/opencode/blob/v2.5.1/services/site/src/docs/content/instructions.mdx);
+ACP-сервер — `packages/cli/src/acp/`, HTTP API и схема событий — `packages/server/src/handlers/session.ts`,
+`packages/schema/src/session-event.ts`, `packages/schema/src/session-inbox.ts`. ACP SDK 1.6.0
+(`@agentclientprotocol/sdk`) — для `elicitation/create` и `$/cancel_request`.
 
 ## Протокол со стороны agentmgr
 
@@ -86,7 +101,12 @@ Hermes Agent (`https://hermes-agent.nousresearch.com/docs/` перенаправ
    Известное (не новое) поведение supervisor'а: `send_message` во время хода сразу переключает сессию на
    новый `run_id`, поэтому у предыдущего выполнения, продолженного очередью (или прерванного и продолженного
    сообщением), терминального события нет и его запись остаётся «running» — так же, как у Codex.
-7. `close_session` → отмена хода и закрытие stdin (оба агента завершаются по EOF).
+7. `close_session` → отмена хода и закрытие stdin (агенты завершаются по EOF).
+8. Только для профилей, которые это включают (сейчас OpenCode): клиент объявляет `elicitation.form` и
+   `_meta["opencode/child-session-updates"]`; `elicitation/create` (форма) превращается в вопросы,
+   `$/cancel_request` от агента закрывает соответствующий вопрос или разрешение (`question.resolved` /
+   `permission.resolved` от воркера) и получает ошибку `-32800`; `steer` во время хода идёт через
+   `_session/steering`; `resume_session_id` — через `session/resume` (без переигрывания истории).
 
 ## Cline
 
@@ -135,8 +155,84 @@ Hermes Agent (`https://hermes-agent.nousresearch.com/docs/` перенаправ
 - `steer` не поддерживается: `/steer` отвечает служебным сообщением внутри текущего хода, а в гонке с концом
   хода ставит текст во внутреннюю очередь Hermes.
 
+## OpenCode
+
+Поддерживается только OpenCode 2.x; проверено на 2.5.1. OpenCode 1.x не поддерживается.
+
+**Воркер** (`opencode acp`). `opencode acp` поднимает собственный приватный сервер (`serve --stdio`,
+связан с ACP-процессом); фоновый сервис OpenCode (`opencode serve --service`, `~/.local/state/opencode/service.json`)
+не используется и не запускается. Процессы живут в группе процессов воркера и завершаются вместе с ним,
+в том числе после `SIGKILL`.
+
+- Учётные данные и провайдер — из конфигурации OpenCode пользователя supervisor'а. Ошибка авторизации
+  (`-32000`) — ошибка запуска с подсказкой `opencode auth login`.
+- ID сессии — собственный формат OpenCode: `ses_`, 12 шестнадцатеричных цифр времени и 14 символов base62
+  (`^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$`). `resume_session_id` проверяется по этому формату, а не как UUID;
+  ID agentmgr (`ses_<uuid>`) отклоняются. `session/resume` не переигрывает историю; неизвестный ID или другой
+  `cwd` — ошибка `-32602`, запуск не удаётся.
+- Модель — из `configOptions` (`model`), поля `models` в ответе `session/new` у OpenCode нет.
+- Разрешения: опции `once` / `always` / `reject` (виды `allow_once` / `allow_always` / `reject_once`);
+  выбираются только одноразовые. По умолчанию OpenCode ничего не спрашивает (всё разрешено); спрашивать
+  его заставляют правила `permissions` с `"effect": "ask"` в его конфигурации — agentmgr их не меняет.
+  **Отказ завершает ход OpenCode** (`stopReason: cancelled`): agentmgr сообщает `run.completed` с пометкой, что
+  ход закончился из-за отказа, а причину по ACP передать нельзя; `send_message` продолжает работу.
+- Вопросы. MCP-серверы сессии OpenCode 2.x регистрирует как инструменты Code Mode: модель вызывает
+  `ask_controller` и `report_task_complete` внутри своего инструмента `execute`
+  (`await tools.agentmgr.ask_controller({...})`); инструкция воркера это не меняет. Собственный
+  инструмент `question` работает, только если клиент объявил `elicitation.form` (иначе OpenCode отменяет форму
+  и велит модели продолжать сама): каждое поле — отдельный вопрос (поля `q0…qN`, свободный ответ — `qN_custom`),
+  поддерживаются строки с вариантами, множественный выбор, да/нет, числа с диапазоном; неподходящий ответ
+  принимается, и поле спрашивается заново с объяснением. Форма другого вида (URL, вложенные схемы) получает
+  `decline`. Когда все поля отвечены, OpenCode получает `accept` с ответами.
+- Фоновые субагенты (`task`) переживают ход родителя. Их запросы разрешений и вопросы приходят с ID корневой
+  сессии и доставляются как обычно. agentmgr подписывается на `opencode/session/child_update` и, если ход
+  родителя закончился, пока субагенты работают, держит выполнение открытым; когда последний завершается,
+  отправляет ход «[agentmgr] Your background subagents have finished…», и результат выполнения — ответ на него.
+  `interrupt_run` в это время завершает выполнение `run.cancelled`, но сами субагенты по ACP не
+  останавливаются — до закрытия воркера.
+- `steer`: `_session/steering` (`outcome: injected`); если ход уже закончился (`promptRequired`), текст
+  запускает следующий ход. Результат выполнения — последнее сообщение агента (по `messageId`).
+- Токены: `usage` ответа `session/prompt` — за ход, вход без кэша; agentmgr суммирует ходы воркера. Ходы
+  субагентов и история до восстановления в сумму не входят.
+- Сбой провайдера — JSON-RPC ошибка `-32603` с `{errorName, status}`; в `run.failed`:
+  `Internal error [provider.internal, HTTP 500] (code -32603)`.
+- Ответ на вопрос `websearch.provider` OpenCode сам сохраняет как свою настройку веб-поиска.
+
+**Управляющая сессия** (`agentmgr opencode [mini] [аргументы]`). agentmgr запускает приватный
+`opencode serve --hostname 127.0.0.1 --port 0` с паролем `OPENCODE_PASSWORD` (Basic-аутентификация
+`opencode:<пароль>`, без него сервер отвечает 401), адрес берётся из строки `server listening on …`.
+Обычный интерфейс подключается к нему через `--server`; фоновый сервис OpenCode не запускается, файл
+регистрации не пишется. В `OPENCODE_CONFIG_CONTENT` сервера (у интерфейса этой переменной нет) добавляются
+`mcp.servers.agentmgr` (`agentmgr mcp -socket …`, `codemode: false`), путь к инструкциям управляющего
+(`~/.cache/agentmgr/opencode-instructions.md`) в `instructions` и правило
+`{"action":"agentmgr_*","resource":"*","effect":"allow"}` последним в `permissions`. Ваши собственные
+`instructions`, `permissions` и MCP-серверы из файлов конфигурации и из `OPENCODE_CONFIG_CONTENT` сохраняются.
+
+Мост (`internal/opencodectl`) — второй клиент того же сервера:
+
+- `GET /api/event` (SSE) — откуда он узнаёт целевую сессию: `session.created` и `session.forked` корневой
+  сессии, `session.inbox.enqueued` пользовательского сообщения без метаданных agentmgr, `session.viewed`
+  (интерфейс сообщает о просмотре сессии). Сессии с `parentID` (субагенты) пропускаются. `-s <id>` задаёт
+  цель сразу; `-c` agentmgr сам превращает в `--session` последней корневой сессии каталога (как это делает
+  OpenCode: `GET /api/session?directory=…&parentID=null&order=desc&limit=1`).
+- `POST /api/session/:id/prompt {id, text, delivery: "queue", metadata: {agentmgr: …}}` — события ставятся в
+  очередь сессии; OpenCode начинает с ними ход, когда агент свободен, и не прерывает идущий. `id` — ID
+  сообщения в формате OpenCode (`msg_` + 12 hex + 14 base62, возрастающий): повтор того же запроса не создаёт
+  дубль. Пока сообщение не доставлено (`session.inbox.delivered`), следующее не отправляется — пришедшее
+  за это время уходит одним сообщением. Ack менеджеру — после того как OpenCode принял сообщение.
+- `session.execution.interrupted` / `failed` при недоставленном сообщении — OpenCode оставляет его в очереди
+  до следующего промпта, поэтому мост через 0,5 с повторяет тот же запрос (тот же `id`), чтобы разбудить
+  сессию. `session.inbox.cancelled` (вы удалили его из очереди) — повтора нет. `404` (сессия удалена) — события
+  ждут следующей сессии и не подтверждаются.
+
 ## Проверка
 
+- `go test ./internal/adapter/acp ./internal/opencodectl ./cmd/agentmgr` — модульные тесты. Для OpenCode:
+  handshake с `elicitation.form` и `_meta`, форма → вопросы в порядке схемы, свободный ответ, повторный вопрос
+  на неподходящий ответ, отмена, отзыв агентом (`$/cancel_request` → `-32800`), отказ в разрешении,
+  завершающий ход, ожидание фоновых субагентов и прерывание во время него, `steer`, `usage` по ходам, ошибка
+  провайдера, `session/resume`; мост — выбор целевой сессии, очередь и пакеты, ack, повтор после прерывания,
+  удалённая сессия; разбор аргументов `agentmgr opencode` и сборка `OPENCODE_CONFIG_CONTENT`.
 - `go test ./internal/adapter/acp` — модульные тесты на сценарном ACP-агенте (тот же тестовый бинарник):
   handshake, инструкции и `mcpServers`, текст/инструменты/usage, продолжение и очередь, выбор только
   одноразовых опций, отмена с закрытием разрешений, разрешение после отмены, сообщение после отмены,
@@ -155,3 +251,24 @@ Hermes Agent (`https://hermes-agent.nousresearch.com/docs/` перенаправ
   отброшен. Cline: старт без учётных данных → ошибка с подсказкой, отказ в `rm -rf`, разрешённая правка,
   отмена, HTTP 500 → `run.failed`; тестовый hub Cline останавливается после проверки, что его PID принадлежит
   временному профилю.
+- OpenCode (opt-in, изолированно: временные `HOME`, `XDG_*`, `OPENCODE_CONFIG_DIR`, `OPENCODE_DB`,
+  `OPENCODE_DISABLE_AUTOUPDATE`, `OPENCODE_MODELS_PATH`, локальный OpenAI-совместимый сценарный сервер; установленный
+  у пользователя OpenCode и его настройки не используются и не меняются):
+
+  ```bash
+  AGENTMGR_ACP_E2E_OPENCODE=/path/to/opencode go test ./internal/adapter/acp -run TestE2EOpenCode -v
+  AGENTMGR_OPENCODE_E2E=/path/to/opencode go test ./internal/opencodectl -run TestE2EBridgeOnOpenCode -v
+  ```
+
+  Воркер: capabilities и формат ID, отказ в `rm -rf` (каталог цел, ход завершён с пометкой), разрешённая
+  правка, собственный `question` (два вопроса, вариант и свободный ответ дошли до модели), `ask_controller` и
+  `report_task_complete` через `execute`, разрешение субагента, `steer`, usage, отмена, HTTP 500 → `run.failed`,
+  отсутствие процессов после закрытия и после `SIGKILL`, восстановление с историей, отказ восстановления в
+  другом `cwd` и по неизвестному ID. Мост: доставка только после появления сессии, событие во время занятого
+  хода приходит модели после его конца, переключение на сессию, в которую написал пользователь (вторая сессия
+  ничего не получила), доставка после прерывания хода, ровно одна доставка каждого события, нет
+  `service.json` и процессов после остановки. Управляющая сессия целиком (`agentmgr opencode` под pty,
+  изолированный менеджер, локальный и эмулированный удалённый supervisor) проверена вручную на 2.5.1: вопрос,
+  разрешение, результат и сбой воркеров пришли в нужную сессию, событие во время занятого хода — после
+  него, `-c` продолжил ту же сессию без повторов, `SIGTERM` интерфейса, `SIGHUP` и `SIGKILL` agentmgr не оставили
+  ни сервера, ни MCP-процесса.

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -12,6 +13,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -19,6 +23,7 @@ import (
 	"github.com/koreychenko/agentmgr/internal/config"
 	"github.com/koreychenko/agentmgr/internal/manager"
 	"github.com/koreychenko/agentmgr/internal/mcpserver"
+	"github.com/koreychenko/agentmgr/internal/opencodectl"
 	"github.com/koreychenko/agentmgr/receiver"
 )
 
@@ -273,4 +278,336 @@ func waitForPath(path string, timeout time.Duration) error {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// launchOpenCode starts an interactive OpenCode (2.x) session as the
+// controller. agentmgr runs a private `opencode serve` on loopback with a
+// random password instead of OpenCode's shared background service, connects
+// the normal TUI to it (`opencode --server URL`) and runs a bridge
+// (internal/opencodectl) that queues manager events into the TUI's session
+// through the server's API. agentmgr's MCP server and the controller
+// instructions reach the server through OPENCODE_CONFIG_CONTENT only, so no
+// OpenCode setting is written to disk. agentmgr stays the parent of both
+// processes and stops the server when the TUI exits.
+func launchOpenCode(ctx context.Context, cfg config.Config, args []string) error {
+	tuiArgs, dir, err := openCodeTUIArgs(args)
+	if err != nil {
+		return err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cache, err := cacheDir()
+	if err != nil {
+		return err
+	}
+	instr := filepath.Join(cache, "opencode-instructions.md")
+	if err := writeIfChanged(instr, []byte(openCodeInstructions()), 0o600); err != nil {
+		return err
+	}
+	content, err := openCodeConfigContent(os.Getenv("OPENCODE_CONFIG_CONTENT"), self, cfg.ManagerSocket, instr)
+	if err != nil {
+		return err
+	}
+	logFile, err := os.OpenFile(filepath.Join(cache, "opencode-controller.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer logFile.Close()
+	log := slog.New(slog.NewTextHandler(logFile, nil)).With("pid", os.Getpid())
+
+	password := opencodectl.NewPassword()
+	env := append(withoutEnv(os.Environ(), "OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD", "OPENCODE_CONFIG_CONTENT"),
+		"OPENCODE_PASSWORD="+password)
+	server := exec.Command(cfg.OpenCodeBinary, "serve", "--hostname", "127.0.0.1", "--port", "0")
+	server.Dir = dir
+	server.Env = append(env, "OPENCODE_CONFIG_CONTENT="+content)
+	server.Stderr = logFile
+	stdout, err := server.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	// Off the terminal and stopped by us; Pdeathsig also stops it if agentmgr is killed.
+	server.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGTERM}
+	if err := server.Start(); err != nil {
+		return fmt.Errorf("start opencode serve: %w", err)
+	}
+	var stopOnce sync.Once
+	stopServer := func() {
+		stopOnce.Do(func() {
+			_ = syscall.Kill(-server.Process.Pid, syscall.SIGTERM)
+			done := make(chan struct{})
+			go func() { _ = server.Wait(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				_ = syscall.Kill(-server.Process.Pid, syscall.SIGKILL)
+				<-done
+			}
+		})
+	}
+	defer stopServer()
+	url, err := openCodeServerURL(stdout, logFile, 30*time.Second)
+	if err != nil {
+		return fmt.Errorf("opencode serve did not start (see %s): %w", logFile.Name(), err)
+	}
+	log.Info("opencode server up", "url", url, "dir", dir)
+	warnIfManagerDown(ctx, cfg)
+
+	b := &opencodectl.Bridge{URL: url, Password: password, Manager: manager.NewClient(cfg.ManagerSocket), Log: log, OutageAfter: cfg.Timeouts.HostLoss.D()}
+	if tuiArgs, err = resolveOpenCodeSession(ctx, b, dir, tuiArgs); err != nil {
+		return err
+	}
+	bctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		if err := b.Run(bctx); err != nil && bctx.Err() == nil {
+			log.Error("event bridge stopped", "err", err)
+		}
+	}()
+
+	// The TUI owns the terminal; Ctrl-C and friends are its business.
+	signal.Ignore(syscall.SIGINT, syscall.SIGQUIT)
+	tui := exec.Command(cfg.OpenCodeBinary, tuiArgs...)
+	tui.Stdin, tui.Stdout, tui.Stderr = os.Stdin, os.Stdout, os.Stderr
+	tui.Env = env                                                      // the password, but not the agentmgr config: the TUI's own settings stay the user's
+	tui.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM} // its server goes with agentmgr
+	// A closed terminal or a SIGTERM to agentmgr ends the TUI, and then the server below.
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGTERM)
+	defer signal.Stop(sigs)
+	if err = tui.Start(); err == nil {
+		go func() {
+			for s := range sigs {
+				_ = tui.Process.Signal(s)
+			}
+		}()
+		err = tui.Wait()
+	}
+	cancel()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		stopServer()
+		os.Exit(exit.ExitCode())
+	}
+	return err
+}
+
+// openCodeTUIArgs checks the arguments for `agentmgr opencode` and returns the
+// TUI's command line with --server's placeholder and the working directory.
+// Only the interactive interfaces are supported: the default TUI and `mini`.
+func openCodeTUIArgs(args []string) (out []string, dir string, err error) {
+	dir, err = os.Getwd()
+	if err != nil {
+		return nil, "", err
+	}
+	rest := args
+	if len(rest) > 0 && rest[0] == "mini" {
+		out = append(out, "mini")
+		rest = rest[1:]
+	}
+	// Flags of the TUI that take a value (see `opencode --help`, `opencode mini --help`).
+	valued := map[string]bool{"-s": true, "--session": true, "-p": true, "--prompt": true, "-m": true, "--model": true,
+		"--agent": true, "--replay-limit": true, "--log-level": true}
+	var positional []string
+	for i := 0; i < len(rest); i++ {
+		a := rest[i]
+		name, _, hasValue := strings.Cut(a, "=")
+		switch {
+		case name == "--server" || name == "--standalone":
+			return nil, "", fmt.Errorf("agentmgr opencode runs its own private OpenCode server; drop %s", name)
+		case valued[name] && !hasValue:
+			if i+1 >= len(rest) {
+				return nil, "", fmt.Errorf("%s needs a value", a)
+			}
+			out = append(out, a, rest[i+1])
+			i++
+		case a == "--":
+			positional = append(positional, rest[i+1:]...)
+			i = len(rest)
+		case strings.HasPrefix(a, "-"):
+			out = append(out, a)
+		default:
+			positional = append(positional, a)
+		}
+	}
+	if len(positional) > 1 || (len(positional) == 1 && out != nil && out[0] == "mini") {
+		return nil, "", fmt.Errorf("agentmgr opencode starts the interactive OpenCode interface (optionally `mini`) with its flags and a directory; unexpected %q", strings.Join(positional, " "))
+	}
+	// OpenCode's own subcommands (`opencode --help`, 2.5.1) win over a
+	// directory of the same name, and none of them is an interactive session.
+	subcommands := []string{"upgrade", "update", "uninstall", "acp", "api", "debug", "auth", "mcp", "plugin",
+		"models", "stats", "run", "session", "service", "reload", "machine", "pair", "serve"}
+	if len(positional) == 1 && slices.Contains(subcommands, positional[0]) {
+		return nil, "", fmt.Errorf("agentmgr opencode starts the interactive OpenCode interface; run `opencode %s` directly", positional[0])
+	}
+	if len(positional) == 1 {
+		info, err := os.Stat(positional[0])
+		if err != nil || !info.IsDir() {
+			return nil, "", fmt.Errorf("agentmgr opencode: %q is not a directory; OpenCode subcommands other than mini are not controller sessions, run them with opencode directly", positional[0])
+		}
+		if dir, err = filepath.Abs(positional[0]); err != nil {
+			return nil, "", err
+		}
+		out = append(out, dir)
+	}
+	return out, dir, nil
+}
+
+// resolveOpenCodeSession inserts --server and turns --continue into the
+// explicit --session of the directory's latest root session, so the bridge
+// and the TUI agree on the session from the start.
+func resolveOpenCodeSession(ctx context.Context, b *opencodectl.Bridge, dir string, args []string) ([]string, error) {
+	var out []string
+	cont := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		name, value, hasValue := strings.Cut(a, "=")
+		switch {
+		case a == "-c" || a == "--continue":
+			cont = true
+			continue
+		case (name == "-s" || name == "--session") && hasValue:
+			b.Session = value
+		case a == "-s" || a == "--session":
+			b.Session = args[i+1]
+			out = append(out, a, args[i+1])
+			i++
+			continue
+		case !hasValue && (a == "-p" || a == "--prompt" || a == "-m" || a == "--model" || a == "--agent" || a == "--replay-limit" || a == "--log-level"):
+			out = append(out, a, args[i+1]) // checked by openCodeTUIArgs
+			i++
+			continue
+		}
+		out = append(out, a)
+	}
+	if cont && b.Session == "" {
+		last, err := b.LatestRoot(ctx, dir)
+		if err != nil {
+			return nil, fmt.Errorf("find the session to continue: %w", err)
+		}
+		if last != "" {
+			b.Session = last
+			out = append(out, "--session", last)
+		}
+	} else if cont {
+		out = append(out, "--continue")
+	}
+	sub := 0
+	if len(out) > 0 && out[0] == "mini" {
+		sub = 1
+	}
+	return append(append(append([]string{}, out[:sub]...), "--server", b.URL), out[sub:]...), nil
+}
+
+// openCodeServerURL reads `opencode serve`'s stdout until it announces its
+// address, then copies the rest of the output to the log.
+func openCodeServerURL(stdout io.Reader, log io.Writer, timeout time.Duration) (string, error) {
+	found := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			line := sc.Text()
+			if _, after, ok := strings.Cut(line, "server listening on "); ok {
+				select {
+				case found <- strings.TrimSpace(after):
+				default:
+				}
+			}
+			fmt.Fprintln(log, line)
+		}
+		close(found)
+	}()
+	select {
+	case url, ok := <-found:
+		if !ok || url == "" {
+			return "", errors.New("the server exited before listening")
+		}
+		return url, nil
+	case <-time.After(timeout):
+		return "", errors.New("timed out waiting for the server address")
+	}
+}
+
+// openCodeInstructions are the controller instructions OpenCode loads as an
+// instructions file.
+func openCodeInstructions() string {
+	return "# agentmgr controller\n\n" + mcpserver.Instructions +
+		"\n\nMessages starting with \"[agentmgr background-worker event\" or \"[agentmgr manager\" are delivered by agentmgr, not typed by the user.\n"
+}
+
+// openCodeConfigContent is the OPENCODE_CONFIG_CONTENT for the controller's
+// server: agentmgr's MCP server with its tools offered directly and allowed,
+// and the controller instructions. A value the user already set is kept and
+// extended.
+func openCodeConfigContent(existing, self, socket, instructions string) (string, error) {
+	cfg := map[string]any{}
+	if strings.TrimSpace(existing) != "" {
+		if err := json.Unmarshal([]byte(existing), &cfg); err != nil {
+			return "", fmt.Errorf("OPENCODE_CONFIG_CONTENT is set but is not plain JSON, so agentmgr cannot extend it: %w", err)
+		}
+	}
+	obj := func(m map[string]any, key string) (map[string]any, error) {
+		v, ok := m[key]
+		if !ok || v == nil {
+			n := map[string]any{}
+			m[key] = n
+			return n, nil
+		}
+		n, ok := v.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("OPENCODE_CONFIG_CONTENT: %q is not an object", key)
+		}
+		return n, nil
+	}
+	list := func(key string) ([]any, error) {
+		v, ok := cfg[key]
+		if !ok || v == nil {
+			return nil, nil
+		}
+		l, ok := v.([]any)
+		if !ok {
+			return nil, fmt.Errorf("OPENCODE_CONFIG_CONTENT: %q is not an array", key)
+		}
+		return l, nil
+	}
+	mcp, err := obj(cfg, "mcp")
+	if err != nil {
+		return "", err
+	}
+	servers, err := obj(mcp, "servers")
+	if err != nil {
+		return "", err
+	}
+	servers["agentmgr"] = map[string]any{
+		"type":     "local",
+		"command":  []string{self, "mcp", "-socket", socket},
+		"codemode": false,
+	}
+	instr, err := list("instructions")
+	if err != nil {
+		return "", err
+	}
+	cfg["instructions"] = append(instr, instructions)
+	perms, err := list("permissions")
+	if err != nil {
+		return "", err
+	}
+	// The controller's own tools; worker permission requests still need resolve_permission.
+	cfg["permissions"] = append(perms, map[string]any{"action": "agentmgr_*", "resource": "*", "effect": "allow"})
+	out, err := json.Marshal(cfg)
+	return string(out), err
+}
+
+// withoutEnv returns env without the named variables.
+func withoutEnv(env []string, names ...string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		if !slices.Contains(names, name) {
+			out = append(out, kv)
+		}
+	}
+	return out
 }

@@ -85,3 +85,9 @@ func TestSetHostKeepsOtherSettings(t *testing.T) {
 		t.Fatal("local must not be editable")
 	}
 }
+
+func TestOpenCodeBinaryDefault(t *testing.T) {
+	if b := Default().OpenCodeBinary; b != "opencode" {
+		t.Fatal(b)
+	}
+}

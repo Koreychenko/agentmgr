@@ -44,6 +44,11 @@ func fakeAgent() {
 		update(sid, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": text}})
 	}
 	sid := "fake-session"
+	if mode == "oc" {
+		sid = "ses_0123456789abABCDEFGHIJklmn"
+	}
+	steerCh := make(chan string, 1)
+	var steerable bool
 
 	prompt := func(id json.RawMessage, text string) {
 		result := map[string]any{"stopReason": "end_turn"}
@@ -54,6 +59,79 @@ func fakeAgent() {
 			update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"})
 			chunk(sid, "world")
 			result["usage"] = map[string]any{"inputTokens": 100, "cachedReadTokens": 20, "outputTokens": 10, "thoughtTokens": 5, "totalTokens": 115}
+		case strings.Contains(text, "ELICITWITHDRAW"):
+			mu.Lock()
+			nextID++
+			eid := nextID
+			ch := make(chan json.RawMessage, 1)
+			waiting[fmt.Sprint(eid)] = ch
+			mu.Unlock()
+			out(map[string]any{"jsonrpc": "2.0", "id": eid, "method": "elicitation/create", "params": map[string]any{
+				"mode": "form", "sessionId": sid, "message": "Pick",
+				"requestedSchema": map[string]any{"type": "object", "properties": map[string]any{"x": map[string]any{"type": "string"}}}}})
+			time.Sleep(200 * time.Millisecond)
+			out(map[string]any{"jsonrpc": "2.0", "method": "$/cancel_request", "params": map[string]any{"requestId": eid}})
+			chunk(sid, string(<-ch))
+		case strings.Contains(text, "ELICITBAD"):
+			r := ask("elicitation/create", map[string]any{"mode": "url", "sessionId": sid, "message": "open", "url": "https://x"})
+			chunk(sid, string(r))
+		case strings.Contains(text, "ELICIT"):
+			// Keys deliberately out of alphabetical order: questions follow the document.
+			schema := json.RawMessage(`{"type":"object","required":["color","n"],"properties":{
+				"color":{"type":"string","title":"Colour","description":"Pick a colour","oneOf":[{"const":"r","title":"Red"},{"const":"b","title":"Blue"}]},
+				"color_custom":{"type":"string"},
+				"ok":{"type":"boolean","title":"Proceed?"},
+				"n":{"type":"integer","minimum":1,"maximum":5},
+				"tags":{"type":"array","items":{"enum":["a","b","c"]}}}}`)
+			r := ask("elicitation/create", map[string]any{"mode": "form", "sessionId": sid, "message": "Need input", "requestedSchema": schema})
+			chunk(sid, string(r))
+		case strings.Contains(text, "OCDENY"):
+			r := ask("session/request_permission", map[string]any{"sessionId": sid,
+				"toolCall": map[string]any{"toolCallId": "p1", "title": "rm", "kind": "execute"},
+				"options": []map[string]any{
+					{"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+					{"optionId": "always", "name": "Always allow", "kind": "allow_always"},
+					{"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+				}})
+			chunk(sid, "partial ")
+			if strings.Contains(string(r), `"reject"`) {
+				result["stopReason"] = "cancelled" // OpenCode ends the turn on a plain reject
+			}
+		case strings.Contains(text, "CHILDREN"):
+			childUpdate := func(status string) {
+				out(map[string]any{"jsonrpc": "2.0", "method": "opencode/session/child_update", "params": map[string]any{
+					"rootSessionId": sid, "childSessionId": "ses_child", "type": "status", "status": status}})
+			}
+			childUpdate("created")
+			childUpdate("running")
+			chunk(sid, "launched")
+			go func() {
+				time.Sleep(300 * time.Millisecond)
+				out(map[string]any{"jsonrpc": "2.0", "method": "opencode/session/child_update", "params": map[string]any{
+					"rootSessionId": "other-root", "childSessionId": "ses_x", "type": "status", "status": "running"}})
+				childUpdate("completed")
+			}()
+		case strings.Contains(text, "STEERHOLD"):
+			mu.Lock()
+			steerable = true
+			mu.Unlock()
+			select {
+			case s := <-steerCh:
+				update(sid, map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": "m1", "content": map[string]any{"type": "text", "text": "before"}})
+				update(sid, map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": "m2", "content": map[string]any{"type": "text", "text": "steered:" + s}})
+			case <-time.After(3 * time.Second):
+				chunk(sid, "no steer")
+			}
+			mu.Lock()
+			steerable = false
+			mu.Unlock()
+		case strings.Contains(text, "USAGE"):
+			chunk(sid, "counted")
+			result["usage"] = map[string]any{"inputTokens": 100, "cachedReadTokens": 20, "outputTokens": 10, "totalTokens": 130}
+		case strings.Contains(text, "PROVERR"):
+			out(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32603, "message": "Internal error",
+				"data": map[string]any{"errorName": "provider.internal", "status": 500}}})
+			return
 		case strings.Contains(text, "PERMNOONCE"):
 			r := ask("session/request_permission", map[string]any{"sessionId": sid,
 				"toolCall": map[string]any{"toolCallId": "p1", "title": "rm -rf x", "kind": "execute", "rawInput": map[string]any{"command": "rm -rf x"}},
@@ -154,14 +232,51 @@ func fakeAgent() {
 			if mode == "v2" {
 				v = 2
 			}
-			out(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{"protocolVersion": v,
-				"agentCapabilities": map[string]any{"loadSession": true}, "authMethods": []any{}}})
+			res := map[string]any{"protocolVersion": v,
+				"agentCapabilities": map[string]any{"loadSession": true}, "authMethods": []any{}}
+			if mode == "oc" {
+				res["agentCapabilities"] = map[string]any{"loadSession": true,
+					"sessionCapabilities": map[string]any{"resume": map[string]any{}, "close": map[string]any{}}}
+				res["_meta"] = map[string]any{"steering": map[string]any{"supported": true}}
+			}
+			out(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": res})
+		case "session/resume":
+			var p struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(m.Params, &p)
+			if mode != "oc" || p.SessionID != sid {
+				out(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32602, "message": "Invalid params"}})
+				continue
+			}
+			out(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{
+				"configOptions": []map[string]any{{"id": "model", "category": "model", "type": "select", "currentValue": "fake/resumed"}}}})
+		case "_session/steering":
+			var p struct {
+				Prompt []struct {
+					Text string `json:"text"`
+				} `json:"prompt"`
+			}
+			_ = json.Unmarshal(m.Params, &p)
+			mu.Lock()
+			ok := steerable
+			mu.Unlock()
+			outcome := "promptRequired"
+			if ok && len(p.Prompt) > 0 {
+				steerCh <- p.Prompt[0].Text
+				outcome = "injected"
+			}
+			out(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{"outcome": outcome}})
 		case "session/new":
 			if mode == "auth" {
 				out(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32000, "message": "Authentication required"}})
 				continue
 			}
 			res := map[string]any{"sessionId": sid, "models": map[string]any{"currentModelId": "fake:model"}}
+			if mode == "oc" {
+				res = map[string]any{"sessionId": sid, "configOptions": []map[string]any{
+					{"id": "model", "category": "model", "type": "select", "currentValue": "fake/oc-model"}}}
+			}
 			if mode == "autoapprove" {
 				res["configOptions"] = []map[string]any{{"id": "auto_approve", "type": "boolean", "currentValue": true, "name": "Auto-approve"}}
 			}

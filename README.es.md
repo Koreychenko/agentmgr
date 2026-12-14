@@ -2,12 +2,12 @@
 
 🇬🇧 [English](README.md) · 🇷🇺 [Русский](README.ru.md) · 🇪🇸 [Español](README.es.md)
 
-Desde una sola sesión de OMP, Claude Code o Codex puedes ejecutar OMP, Claude Code, Codex, Cline y Hermes Agent en tu equipo o en equipos Linux remotos por SSH. Inicia los agentes mediante MCP y recibe automáticamente sus preguntas, solicitudes de permiso, resultados y errores en esa misma sesión. No hace falta consultar el estado periódicamente, usar tmux ni leer la salida del terminal.
+Desde una sola sesión de OMP, Claude Code, Codex u OpenCode puedes ejecutar OMP, Claude Code, Codex, Cline, Hermes Agent y OpenCode en tu equipo o en equipos Linux remotos por SSH. Inicia los agentes mediante MCP y recibe automáticamente sus preguntas, solicitudes de permiso, resultados y errores en esa misma sesión. No hace falta consultar el estado periódicamente, usar tmux ni leer la salida del terminal.
 
 [Diseño](docs/superpowers/specs/2026-12-11-agent-manager-design.md)
 
 ```text
-Controlador (OMP / Claude Code / Codex)
+Controlador (OMP / Claude Code / Codex / OpenCode)
   │ MCP ↓   ↑ eventos (extensión / hooks / puente)
   │ Socket Unix (0600)
 agentmgr serve (SQLite)
@@ -15,15 +15,15 @@ agentmgr serve (SQLite)
   │  ├─ omp --mode rpc
   │  ├─ claude -p stream-json
   │  ├─ codex app-server
-  │  └─ cline --acp / hermes acp
+  │  └─ cline --acp / hermes acp / opencode acp
   └─ ssh <host> agentmgr supervisor attach
      └─ agentmgr supervisor (systemd --user)
-        └─ omp / claude / codex / cline / hermes
+        └─ omp / claude / codex / cline / hermes / opencode
 ```
 
 ## Instalación
 
-Necesitas Linux con `systemd --user`, Go 1.26 y al menos un agente (`omp`, `claude`, `codex`, `cline` o `hermes`) en el `PATH`. Cline y Hermes [solo pueden actuar como agentes de trabajo](docs/acp-workers.md), no como controladores.
+Necesitas Linux con `systemd --user`, Go 1.26 y al menos un agente (`omp`, `claude`, `codex`, `cline`, `hermes` u `opencode`) en el `PATH`. Cline y Hermes [solo pueden actuar como agentes de trabajo](docs/acp-workers.md), no como controladores. La compatibilidad con OpenCode es para OpenCode 2.x y se ha probado con la 2.5.1; OpenCode 1.x no es compatible.
 
 ```bash
 make install-local
@@ -81,17 +81,20 @@ Inicia el controlador mediante agentmgr. Verás la interfaz habitual del agente,
 agentmgr omp [argumentos]
 agentmgr claude [argumentos]
 agentmgr codex [argumentos]
+agentmgr opencode [mini] [argumentos]
 ```
 
 - **OMP** se ejecuta con `omp -e <receiver>`. La extensión integrada se guarda en `~/.cache/agentmgr/`. Registra las herramientas mediante `agentmgr tools` y `agentmgr call` y entrega los eventos con `sendMessage` y `triggerTurn`. No se instala nada en `~/.omp`.
 - **Claude Code** se ejecuta con `claude --mcp-config … --settings …`. `agentmgr mcp` proporciona las herramientas. Los hooks `SessionStart` y `Stop` usan `asyncRewake`: un único proceso `agentmgr claude-wait` por sesión imprime los eventos relevantes y termina con el código 2 para reactivar incluso una sesión inactiva. Vuelve a esperar tras cada turno. La interfaz muestra «Stop hook feedback». Tu configuración no cambia. Así se evita depender de los canales experimentales de Claude Code, que requieren autorización de la organización.
 - **Codex** usa un `codex app-server` dedicado con un socket en `$XDG_RUNTIME_DIR/agentmgr/` y la interfaz habitual (`codex --remote unix://…`). agentmgr sigue siendo el proceso padre de ambos. El servidor recibe el servidor MCP de agentmgr con herramientas preautorizadas y las instrucciones de control mediante `-c`. Un segundo cliente WebSocket (`internal/codexctl`) localiza el hilo de la interfaz y entrega los eventos mediante `turn/start` cuando termina el turno en curso. Las solicitudes de permiso aparecen en tu interfaz. Registro: `~/.cache/agentmgr/codex-controller.log`.
+- **OpenCode** (2.x) inicia un `opencode serve` privado en `127.0.0.1` con puerto y contraseña aleatorios, en lugar del servicio en segundo plano compartido de OpenCode, y la interfaz habitual conectada a él (`opencode --server …`, u `opencode mini --server …` con `agentmgr opencode mini`). agentmgr sigue siendo el proceso padre de ambos y detiene el servidor al salir de la interfaz, también si se cierra el terminal o se mata a agentmgr. El servidor recibe el servidor MCP de agentmgr (sus herramientas, ofrecidas directamente y permitidas) y las instrucciones de control solo mediante `OPENCODE_CONFIG_CONTENT`; si ya defines esa variable, se conserva y se amplía, y no se escribe nada en tu configuración de OpenCode. Un puente (`internal/opencodectl`) sigue el flujo de eventos del servidor y encola los eventos en tu sesión con `POST /api/session/:id/prompt {delivery:"queue"}`: OpenCode los entrega en cuanto el agente termina el trabajo en curso, sin interrumpirlo nunca. El destino es la sesión que creaste, en la que escribiste, que bifurcaste o que abriste por última vez en esta interfaz (OpenCode no informa de qué sesión muestra la interfaz); las sesiones de subagentes nunca son destino. Las solicitudes de permiso aparecen en tu interfaz. Se rechazan `--server` y `--standalone`, y solo se inicia la interfaz interactiva (no `run`, `serve` ni otros subcomandos). Registro: `~/.cache/agentmgr/opencode-controller.log`.
 
 Para recuperar las herramientas y los eventos, reanuda la sesión con los argumentos propios del agente:
 
 - `agentmgr omp --resume <id>` (`--continue`, `--restore`)
 - `agentmgr claude --resume <id>` (`--continue`)
 - `agentmgr codex resume <id>` (`resume --last`)
+- `agentmgr opencode -s <ses_…>` (`-c`: agentmgr busca la última sesión de primer nivel del directorio y la pasa como `--session`)
 
 Ignora la sugerencia `codex --remote unix://… resume …` al salir: ese socket ya no existe. Usa `agentmgr codex resume <id>`. Ejecuta un solo controlador, ya que el gestor utiliza un único cursor para confirmar la recepción de eventos.
 
@@ -116,7 +119,7 @@ Primero detén el proceso original. Llama a `start_session` en el mismo equipo, 
 }
 ```
 
-Usa el UUID nativo completo de la CLI o el `native_session_id` de un agente anterior, no el identificador `ses_…` de agentmgr. Claude y OMP usan `--resume`. Codex utiliza `thread/resume` y un servidor MCP temporal `agentmgr_worker` para comunicarse con el controlador. Cline y Hermes no admiten `resume_session_id`. Omite este campo para iniciar una sesión nueva.
+Usa el UUID nativo completo de la CLI o el `native_session_id` de un agente anterior, no el identificador `ses_…` de agentmgr. Claude y OMP usan `--resume`. Codex utiliza `thread/resume` y un servidor MCP temporal `agentmgr_worker` para comunicarse con el controlador. OpenCode usa su propio identificador de sesión en lugar de un UUID: `ses_` seguido de 26 letras y dígitos, como `ses_d8be7f37fffequusAqKDCqizln` (`opencode session list` o el `native_session_id` de un agente); se rechazan los identificadores de agentmgr (`ses_<uuid>`). Se reanuda con `session/resume` de ACP, que falla si el identificador no existe o el `cwd` es otro. Cline y Hermes no admiten `resume_session_id`. Omite este campo para iniciar una sesión nueva.
 
 Actualiza primero el servidor MCP, el gestor y el supervisor. Los nuevos valores de `session_id` y `run_id` confirman que se aceptó la solicitud, **no que se haya recuperado la sesión**. Espera a recibir `session.ready` con el UUID original o un error de inicio. No se repiten los eventos anteriores de agentmgr. El supervisor impide reutilizar un UUID que ya controla, pero no detecta un terminal independiente. Antes de volver al terminal, llama a `close_session` y espera a `session.exited`. Para continuar con un agente activo, usa `send_message`.
 
@@ -130,6 +133,7 @@ Actualiza primero el servidor MCP, el gestor y el supervisor. Los nuevos valores
 | OMP | `message_end` y progreso de `task` |
 | Codex | `thread/tokenUsage/updated`, `subAgentActivity` |
 | Hermes | `usage` en la respuesta ACP a `session/prompt` |
+| OpenCode | `usage` de cada turno en la respuesta ACP a `session/prompt`, sumado por agentmgr; solo los turnos de este agente, sin subagentes |
 | Cline | No informa de tokens por ACP |
 
 El supervisor envía una instantánea como máximo cada cinco segundos y antes de terminar la ejecución. El gestor solo conserva la última, fuera del registro de eventos. No calcula costes.
@@ -147,6 +151,7 @@ Los agentes pueden enviar preguntas al controlador mediante `ask_controller`:
 - OMP: herramienta del host registrada por RPC con `set_host_tools`. Las solicitudes interactivas `select/input/editor` se convierten en preguntas y `confirm` en una solicitud de permiso.
 - Codex: herramienta dinámica en `thread/start{dynamicTools}` que requiere `experimentalApi`. La solicitud nativa `request_user_input` también se convierte en pregunta.
 - Claude: herramienta MCP de `agentmgr worker-tools`. Hermes recibe la misma herramienta a través de ACP `session/new{mcpServers}`.
+- OpenCode: la misma herramienta MCP mediante `session/new{mcpServers}`. OpenCode 2.x ofrece los servidores MCP de la sesión como herramientas de Code Mode, así que el modelo las llama dentro de su herramienta `execute` (`tools.agentmgr.ask_controller(…)`). La herramienta `question` propia de OpenCode llega a agentmgr como un formulario ACP (`elicitation/create`): cada campo se convierte en una pregunta para el controlador, las opciones se ofrecen como opciones, una respuesta que no coincide con ninguna va al campo de texto libre de OpenCode y una respuesta inutilizable (por ejemplo, un número fuera de rango) se vuelve a preguntar.
 - Cline ignora los servidores MCP de la sesión. Solo puede dejar una pregunta en el último mensaje del turno.
 
 ### Permisos
@@ -156,7 +161,7 @@ La configuración del agente (en el proyecto, `~/.codex` o `.claude`) determina 
 - Claude: hook nativo `PermissionRequest`. Si la política de Claude lo desactiva, no llegarán solicitudes por esta vía.
 - Codex: `item/commandExecution/requestApproval`, `item/fileChange/requestApproval`, `item/permissions/requestApproval`, `mcpServer/elicitation/request`.
 - OMP: `confirm`.
-- Cline y Hermes: `session/request_permission` de ACP, solo con `allow_once` o `reject_once`, nunca con permisos permanentes.
+- Cline, Hermes y OpenCode: `session/request_permission` de ACP, solo con `allow_once` o `reject_once`, nunca con permisos permanentes. OpenCode pregunta según sus reglas `permissions` (por defecto lo permite todo). Al denegar una solicitud, OpenCode termina su turno; agentmgr completa entonces la ejecución con una nota de que el motivo no puede transmitirse por ACP.
 
 Por defecto el permiso vale una sola vez. Si Claude ofrece `options`, pide autorización expresa al usuario para la regla concreta y el lugar donde se guardará antes de enviar `allow: true` y el identificador `option` de esa solicitud. Claude aplica la regla. No envíes `option` al denegar el permiso.
 
@@ -170,7 +175,7 @@ Con `approvals_reviewer = "auto_review"` en `~/.codex/config.toml`, Codex revisa
 
 ### Fin de la ejecución
 
-OMP emite `prompt_result{status, sessionSettled:true}` cuando terminan las continuaciones y los subagentes. Claude envía un mensaje `result` y Codex emite `turn/completed`. Cline y Hermes devuelven `stopReason` en la respuesta a `session/prompt`. En Codex, Cline y Hermes, los mensajes encolados con `send_message` durante un turno inician otro turno de la misma ejecución, que finaliza una sola vez. Solo una llamada explícita a `report_task_complete` genera `task.completed`. En caso contrario, el resultado de la tarea es `unknown`.
+OMP emite `prompt_result{status, sessionSettled:true}` cuando terminan las continuaciones y los subagentes. Claude envía un mensaje `result` y Codex emite `turn/completed`. Cline, Hermes y OpenCode devuelven `stopReason` en la respuesta a `session/prompt`. Los subagentes de OpenCode se ejecutan en segundo plano y pueden seguir después del turno: agentmgr los sigue (`opencode/session/child_update`) y, cuando termina el último, envía un turno más pidiendo al agente que concluya con sus resultados, de modo que la ejecución termina después de ellos. En Codex, Cline, Hermes y OpenCode, los mensajes encolados con `send_message` durante un turno inician otro turno de la misma ejecución, que finaliza una sola vez. Solo una llamada explícita a `report_task_complete` genera `task.completed`. En caso contrario, el resultado de la tarea es `unknown`.
 
 ### Fallos
 
@@ -180,6 +185,8 @@ El supervisor detecta la terminación de procesos (`agent.crashed` y `run.failed
 - `run.stalled`: posible bloqueo por falta de progreso. La espera de una respuesta no activa el temporizador. Las herramientas en ejecución tienen su propio plazo.
 - `agent.unresponsive`: falló una comprobación de respuesta (OMP `get_state` o Codex `thread/read`).
 
+Los errores del proveedor de OpenCode terminan la ejecución con `run.failed`, indicando el error y el estado HTTP, por ejemplo `Internal error [provider.internal, HTTP 500]`.
+
 Si se pierde la conexión con el equipo, se emite `agent.unreachable`: se desconoce el estado del proceso. Al reconectar, el gestor compara la instantánea y emite `agent.recovered` o `agent.crashed{supervisor_restarted}`.
 
 ### Entrega de eventos
@@ -188,6 +195,8 @@ Los eventos se guardan en SQLite antes de enviarse por SSE. El receptor de OMP e
 
 El receptor confirma la secuencia continua de eventos una vez que los mensajes aparecen en el historial de la sesión. Detecta repeticiones por `event_id`. Si falta parte del historial, se emite `stream.gap` con una instantánea. Si el gestor no está disponible durante más de 45 segundos, el receptor envía un aviso local y otro al recuperar la conexión.
 
+Los puentes de Codex y OpenCode confirman un evento cuando el agente lo ha aceptado: Codex al empezar el turno y OpenCode al guardar el mensaje encolado en la sesión. El puente de OpenCode mantiene un solo mensaje encolado a la vez y envía juntos los eventos llegados entretanto, una vez que OpenCode lo ha entregado. Si interrumpes el turno tras el que espera, vuelve a enviar el mismo mensaje (con el mismo identificador, sin duplicarlo) para reactivar la sesión; si lo quitas de la cola en la interfaz, no se vuelve a ofrecer.
+
 ## Limitaciones
 
 - Cualquiera con acceso al socket del gestor (modo `0600`) puede actuar como controlador único.
@@ -195,6 +204,7 @@ El receptor confirma la secuencia continua de eventos una vez que los mensajes a
 - El supervisor guarda el registro en memoria. Al reiniciarlo se pierden los eventos que el gestor aún no ha confirmado.
 - Si se termina `codex app-server` con `kill -9`, un comando aislado puede seguir ejecutándose en su propia sesión. Esto no ocurre con un cierre normal.
 - Claude no admite `probe` ni `steer`. Los bloqueos solo se detectan al vencer el plazo de cada fase.
+- OpenCode no admite `probe`. Una denegación de permiso no puede llevar un motivo y termina su turno. Interrumpir una ejecución que espera a subagentes en segundo plano no los detiene por ACP; se detienen al cerrar el agente. El turno final tras los subagentes en segundo plano es un mensaje de agentmgr en el historial de la sesión. En OpenCode 2.x, las herramientas MCP del agente son herramientas de Code Mode. Responder a la pregunta `websearch.provider` de OpenCode puede guardar la preferencia de búsqueda web de OpenCode. Como controlador, la sesión de destino se deduce de lo que haces en la interfaz, y un evento encolado en una sesión que abandonas se entrega allí con tu siguiente mensaje en ella.
 - Cline y Hermes no admiten `probe` ni `steer`. Cline tampoco admite preguntas estructuradas, `report_task_complete` ni recuento de tokens. Hermes deniega los permisos tras 60 segundos y espera como máximo 300 segundos por una respuesta. Consulta los [detalles y versiones probadas de los agentes ACP](docs/acp-workers.md).
 - Los equipos remotos requieren Linux con `systemd --user`. Las altas se aplican de inmediato; los cambios y las bajas requieren reiniciar el gestor.
 
@@ -203,4 +213,11 @@ El receptor confirma la secuencia continua de eventos una vez que los mensajes a
 ```bash
 make test   # go test -race ./... + bun test (receptor)
 make lint
+```
+
+Las pruebas de extremo a extremo con agentes reales son opcionales; consulta [agentes ACP](docs/acp-workers.md#проверка). Para OpenCode, con un directorio personal, una configuración y un modelo local simulado aislados:
+
+```bash
+AGENTMGR_ACP_E2E_OPENCODE=$(command -v opencode) go test -run TestE2EOpenCode -v ./internal/adapter/acp/
+AGENTMGR_OPENCODE_E2E=$(command -v opencode) go test -run TestE2EBridgeOnOpenCode -v ./internal/opencodectl/
 ```

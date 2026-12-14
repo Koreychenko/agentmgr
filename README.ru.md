@@ -2,8 +2,8 @@
 
 🇬🇧 [English](README.md) · 🇷🇺 [Русский](README.ru.md) · 🇪🇸 [Español](README.es.md)
 
-Управляющая сессия (OMP, Claude Code или Codex) запускает фоновые сессии OMP, Claude Code, Codex, Cline и
-Hermes Agent — на этой
+Управляющая сессия (OMP, Claude Code, Codex или OpenCode) запускает фоновые сессии OMP, Claude Code, Codex, Cline,
+Hermes Agent и OpenCode — на этой
 машине или на удалённых Linux-хостах по ssh — через MCP и
 **автоматически** получает в ту же сессию их вопросы, запросы разрешений, результаты и сбои — без
 polling'а и без tmux/scraping терминала.
@@ -21,13 +21,14 @@ polling'а и без tmux/scraping терминала.
            ├─ omp --mode rpc        (systemd --user)                      (systemd --user)
            ├─ claude -p stream-json  ├─ omp / claude / codex               ├─ omp / claude / codex
            ├─ codex app-server       …                                     …
-           └─ cline --acp / hermes acp (ACP)
+           └─ cline --acp / hermes acp / opencode acp (ACP)
 ```
 
 ## Установка
 
 Нужны Linux с `systemd --user`, Go 1.26 и хотя бы один из агентов (`omp`, `claude`, `codex`, `cline`,
-`hermes`) в `PATH`. Cline и Hermes — только воркеры, см. [docs/acp-workers.md](docs/acp-workers.md).
+`hermes`, `opencode`) в `PATH`. Cline и Hermes — только воркеры, см. [docs/acp-workers.md](docs/acp-workers.md).
+OpenCode поддерживается в версиях 2.x (проверено на 2.5.1); OpenCode 1.x не поддерживается.
 
 ```bash
 make install-local     # бинарник в ~/.local/bin, менеджер как systemd --user сервис
@@ -92,6 +93,7 @@ agentmgr host remove devbox [-uninstall]    # убрать из конфига (
 agentmgr omp [аргументы omp]
 agentmgr claude [аргументы claude]
 agentmgr codex [аргументы codex]
+agentmgr opencode [mini] [аргументы opencode]
 ```
 
 - **`agentmgr omp`** — `omp -e <receiver>`: расширение (встроено в бинарник, пишется в
@@ -108,10 +110,24 @@ agentmgr codex [аргументы codex]
   а мост (`internal/codexctl`) — второй клиент app-server по WebSocket — находит тред интерфейса и, когда он
   простаивает, запускает в нём ход с событиями (`turn/start`). Если идёт ход, события ждут его окончания.
   Запросы разрешений из таких ходов приходят в интерфейс, то есть вам. Журнал: `~/.cache/agentmgr/codex-controller.log`.
+- **`agentmgr opencode`** (OpenCode 2.x) — вместо общего фонового сервиса OpenCode agentmgr поднимает собственный
+  `opencode serve` на `127.0.0.1` со случайными портом и паролем и запускает поверх него обычный интерфейс
+  (`opencode --server …`; с `agentmgr opencode mini` — `opencode mini --server …`). agentmgr остаётся родителем
+  обоих процессов и останавливает сервер при выходе из интерфейса, а также при закрытии терминала или гибели
+  agentmgr. MCP-сервер agentmgr (инструменты предлагаются напрямую и разрешены) и инструкции управляющего сервер
+  получает только через `OPENCODE_CONFIG_CONTENT` (ваше значение этой переменной сохраняется и дополняется);
+  в конфигурацию OpenCode ничего не пишется. Мост (`internal/opencodectl`) следит за потоком событий сервера и ставит
+  события в очередь вашей сессии (`POST /api/session/:id/prompt {delivery:"queue"}`): OpenCode отдаёт их агенту,
+  как только тот закончит текущую работу, и никогда её не прерывает. Целевая сессия — та, которую вы в этом
+  интерфейсе последней создали, ответвили, открыли или в которую написали (OpenCode не сообщает, какую сессию
+  показывает интерфейс); сессии субагентов целью не бывают. Запросы разрешений приходят в интерфейс. `--server`
+  и `--standalone` отклоняются, запускается только интерактивный интерфейс (не `run`, `serve` и другие подкоманды).
+  Журнал: `~/.cache/agentmgr/opencode-controller.log`.
 
 Восстановление сессий — штатными средствами агента, аргументы передаются как есть:
 `agentmgr omp --resume <id>` (`--continue`, `--restore`), `agentmgr claude --resume <id>` (`--continue`),
-`agentmgr codex resume <id>` (`resume --last`). Восстановленная сессия снова получает инструменты и события.
+`agentmgr codex resume <id>` (`resume --last`), `agentmgr opencode -s <ses_…>` (`-c`: agentmgr сам находит последнюю
+сессию верхнего уровня в каталоге и передаёт её как `--session`). Восстановленная сессия снова получает инструменты и события.
 Подсказка Codex при выходе («codex --remote unix://… resume …») указывает на сокет, которого уже нет, —
 используйте `agentmgr codex resume <id>`.
 
@@ -141,8 +157,11 @@ agentmgr codex [аргументы codex]
 
 `resume_session_id` — полный нативный UUID из CLI или `native_session_id` прежнего
 воркера, не `ses_…`. Claude и OMP используют `--resume`, Codex — `thread/resume`
-и временный MCP `agentmgr_worker` для связи с управляющим. Cline и Hermes этот
-параметр не принимают. Без него запускается новая сессия.
+и временный MCP `agentmgr_worker` для связи с управляющим. OpenCode вместо UUID
+принимает собственный ID сессии: `ses_` и 26 букв и цифр, например `ses_d8be7f37fffequusAqKDCqizln`
+(`opencode session list` или `native_session_id` воркера); ID agentmgr (`ses_<uuid>`) отклоняются.
+Восстановление идёт через ACP `session/resume`, который отказывает для неизвестного ID или другого `cwd`.
+Cline и Hermes этот параметр не принимают. Без него запускается новая сессия.
 Обновите MCP, менеджер и supervisor перед использованием. Новый `session_id`
 и `run_id` подтверждают приём команды, а не восстановление: дождитесь `session.ready`
 с исходным UUID или ошибки запуска. Старые события agentmgr не переигрываются.
@@ -155,7 +174,8 @@ Supervisor блокирует повторный захват известног
 (тип, модель, статус, токены). Токены субагентов входят в итог; у субагентов OMP известен только их общий
 итог. Данные берутся из протокола агента (Claude — `modelUsage` и события задач; OMP — `message_end` и прогресс
 инструмента `task`; Codex — `thread/tokenUsage/updated` и `subAgentActivity`; Hermes — `usage` ответа
-ACP `session/prompt`; Cline токены по ACP не сообщает). Супервизор отправляет снимок
+ACP `session/prompt`; OpenCode — `usage` каждого хода в ответе `session/prompt`, agentmgr их суммирует,
+только ходы самого воркера без субагентов; Cline токены по ACP не сообщает). Супервизор отправляет снимок
 не чаще раза в 5 с и перед концом run; менеджер хранит последний снимок, в журнал событий он не попадает.
 Стоимость не считается.
 
@@ -169,13 +189,20 @@ ACP `session/prompt`; Cline токены по ACP не сообщает). Суп
 - **Вопросы.** OMP-воркер получает host-tool `ask_controller` (RPC `set_host_tools`); Codex-воркер —
   dynamic tool `ask_controller` (`thread/start{dynamicTools}`, нужен `experimentalApi`); Claude-воркер —
   MCP-инструмент `ask_controller` из `agentmgr worker-tools`; Hermes-воркер — он же, переданный в ACP
-  `session/new{mcpServers}`. У Cline вопросов нет (сессионные MCP-серверы он игнорирует): вопрос — последнее
-  сообщение хода. Собственный `request_user_input` Codex
+  `session/new{mcpServers}`. OpenCode-воркер получает тот же
+  MCP-инструмент через `session/new{mcpServers}`; в OpenCode 2.x сессионные MCP-серверы — инструменты Code Mode,
+  модель вызывает их внутри своего инструмента `execute` (`tools.agentmgr.ask_controller(…)`). Собственный
+  инструмент `question` OpenCode приходит как ACP-форма `elicitation/create`: каждое поле — отдельный вопрос
+  управляющему, варианты — опции, ответ вне вариантов уходит в поле свободного ответа OpenCode, неподходящий
+  ответ (например, число вне диапазона) задаётся заново. У Cline вопросов нет (сессионные MCP-серверы он
+  игнорирует): вопрос — последнее сообщение хода. Собственный `request_user_input` Codex
   тоже становится вопросом. Интерактивные UI-запросы OMP
   (`select/input/editor` → вопрос, `confirm` → разрешение) тоже доставляются.
 - **Разрешения.** Claude: штатный хук `PermissionRequest`; Codex: запросы `item/commandExecution|fileChange|
-  permissions/requestApproval` и `mcpServer/elicitation/request`; OMP: `confirm`; Cline и Hermes: ACP
-  `session/request_permission` (выбирается только `allow_once`/`reject_once`, никогда «always»). Всё это →
+  permissions/requestApproval` и `mcpServer/elicitation/request`; OMP: `confirm`; Cline, Hermes и OpenCode: ACP
+  `session/request_permission` (выбирается только `allow_once`/`reject_once`, никогда «always»). OpenCode
+  спрашивает по своим правилам `permissions` (по умолчанию разрешено всё); отказ завершает его ход, и agentmgr
+  завершает выполнение с пометкой, что причину отказа по ACP передать нельзя. Всё это →
   `permission.required`; решение принимает только управляющий агент (`resolve_permission`).
   Политику прав (что вообще спрашивать) задаёт конфиг самого агента в проекте/`~/.codex`/`.claude`.
   По умолчанию ответ разовый. Если Claude предложил `options`, после явного согласия пользователя
@@ -191,13 +218,16 @@ ACP `session/prompt`; Cline токены по ACP не сообщает). Суп
   agentmgr `"codex_args": ["-c", "approvals_reviewer=\"user\""]`.
 - **Конец выполнения.** OMP: `prompt_result{status, sessionSettled:true}` (учитывает продолжения и
   подагентов). Claude: кадр `result`. Codex: `turn/completed`; сообщения в очереди (`send_message` во время хода)
-  запускают следующий ход того же выполнения, поэтому выполнение завершается один раз. Cline и Hermes: ответ
-  на `session/prompt` со `stopReason`, очередь — как у Codex. `task.completed` — только по явному `report_task_complete`;
+  запускают следующий ход того же выполнения, поэтому выполнение завершается один раз. Cline, Hermes и OpenCode: ответ
+  на `session/prompt` со `stopReason`, очередь — как у Codex. Субагенты OpenCode работают в фоне и могут
+  пережить ход: agentmgr следит за ними (`opencode/session/child_update`) и, когда завершается последний,
+  отправляет ещё один ход с просьбой закончить по их результатам, поэтому выполнение завершается после них. `task.completed` — только по явному `report_task_complete`;
   иначе итог поручения `unknown`.
 - **Сбои.** supervisor видит выход процесса (`agent.crashed` + `run.failed`, exit code/signal);
   watchdog (отдельная горутина, только таймстемпы): `session.start_failed` по startup-deadline,
   `run.stalled` (подозрение) по отсутствию прогресса — ожидание ввода таймер не запускает, активный
-  инструмент имеет отдельный deadline; `agent.unresponsive` по probe (OMP `get_state`, Codex `thread/read`).
+  инструмент имеет отдельный deadline; `agent.unresponsive` по probe (OMP `get_state`, Codex `thread/read`). Ошибка провайдера OpenCode завершает
+  выполнение `run.failed` с именем ошибки и HTTP-статусом, например `Internal error [provider.internal, HTTP 500]`.
   Потеря связи с хостом → `agent.unreachable` (состояние процессов неизвестно), после
   переподключения — сверка snapshot → `agent.recovered` либо `agent.crashed{supervisor_restarted}`.
 - **Доставка.** Событие сначала пишется в SQLite, потом уходит в SSE. Receiver: значимые события —
@@ -205,7 +235,11 @@ ACP `session/prompt`; Cline токены по ACP не сообщает). Суп
   текущего), служебные (`session.starting`, `run.started`, `session.ready`, `*.resolved`) — только ack.
   Ack — после появления события в истории сессии, префиксом; replay распознаётся по `event_id`.
   Пропуск истории → `stream.gap` со snapshot. Недоступность менеджера > 45 s → одно локальное
-  сообщение и одно — о восстановлении.
+  сообщение и одно — о восстановлении. Мосты Codex и OpenCode подтверждают событие, когда агент его принял:
+  Codex — с началом хода, OpenCode — когда сообщение очереди сохранено в сессии. Мост OpenCode держит в очереди
+  одно сообщение и всё, что пришло за это время, отправляет одним сообщением после его доставки. Если вы прерываете
+  ход, за которым оно ждёт, мост повторяет то же сообщение (тот же ID, без дубля), чтобы разбудить сессию; если вы
+  удалили его из очереди в интерфейсе, повторно оно не предлагается.
 
 ## Ограничения
 
@@ -218,6 +252,12 @@ ACP `session/prompt`; Cline токены по ACP не сообщает). Суп
 - Codex: если процесс `codex app-server` убит `kill -9`, запущенная им в песочнице команда может
   доработать сама (она в своей сессии); штатное закрытие такого не оставляет.
 - Claude: `probe` не поддерживается (зависание определяется только по deadline фазы), `steer` — нет.
+- OpenCode: `probe` не поддерживается; отказ в разрешении не может нести причину и завершает ход; прерывание
+  выполнения, ждущего фоновых субагентов, не останавливает их по ACP (они завершаются при закрытии воркера);
+  заключительный ход после фоновых субагентов — сообщение agentmgr в истории сессии; MCP-инструменты воркера в
+  OpenCode 2.x — инструменты Code Mode; ответ на вопрос OpenCode `websearch.provider` может сохранить его
+  собственную настройку веб-поиска. В роли управляющего целевая сессия выводится из ваших действий в интерфейсе;
+  событие, поставленное в очередь покинутой сессии, будет доставлено туда вместе с вашим следующим сообщением в ней.
 - Cline и Hermes (ACP): `probe` и `steer` не поддерживаются; у Cline нет вопросов, `report_task_complete`
   и учёта токенов; Hermes сам отказывает в разрешении через 60 с, а вопрос ждёт не дольше 300 с.
   Подробности и проверенные версии — [docs/acp-workers.md](docs/acp-workers.md).
@@ -229,4 +269,12 @@ ACP `session/prompt`; Cline токены по ACP не сообщает). Суп
 ```bash
 make test   # go test -race ./... + bun test (receiver)
 make lint
+```
+
+Сквозные проверки на настоящих агентах включаются явно, см. [docs/acp-workers.md](docs/acp-workers.md#проверка).
+Для OpenCode — с изолированными домашним каталогом, конфигурацией и локальной тестовой моделью:
+
+```bash
+AGENTMGR_ACP_E2E_OPENCODE=$(command -v opencode) go test -run TestE2EOpenCode -v ./internal/adapter/acp/
+AGENTMGR_OPENCODE_E2E=$(command -v opencode) go test -run TestE2EBridgeOnOpenCode -v ./internal/opencodectl/
 ```
