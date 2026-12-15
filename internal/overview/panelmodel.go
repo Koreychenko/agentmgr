@@ -42,9 +42,11 @@ type PanelCard struct {
 	// when it follows the local manager (never for a remote viewer).
 	Actions []PanelAction
 	Hint    string // why taking control is not possible right now
-	// Dismiss is the ✕ that removes the card (local panel only), nil when
-	// the session cannot be dismissed at all. The manager decides again.
-	Dismiss *PanelAction
+	// Dismiss is the × in the corner that removes the card (local panel
+	// only), nil when the session cannot be dismissed at all. The manager
+	// decides again. DismissName is its accessible name and tooltip.
+	Dismiss     *PanelAction
+	DismissName string
 }
 
 // PanelAction is one manual-takeover button.
@@ -170,6 +172,9 @@ func panelCard(s protocol.OverviewSession, now time.Time) PanelCard {
 	c.ID = "…" + string(id[max(0, len(id)-8):])
 	c.Actions, c.Hint = panelActions(s)
 	c.Dismiss = panelDismiss(s)
+	if c.Dismiss != nil {
+		c.DismissName = dismissName(s)
+	}
 	if m := s.Milestone; m != nil && m.RunID != "" && m.RunID == s.RunID {
 		c.Milestone = m.Text
 		c.Source = m.Source + " · " + m.At.Local().Format("02 Jan 15:04")
@@ -198,16 +203,21 @@ var controlBadges = map[protocol.Control]PanelBadge{
 	protocol.ControlReturning: {"Returning to worker", "warn"}, protocol.ControlUncertain: {"Ownership uncertain", "bad"},
 }
 
-// panelDismiss decides the ✕ of a card. Active sessions, sessions under
+// dismissName says what the × does: an open session is closed first.
+func dismissName(s protocol.OverviewSession) string {
+	if s.Closed {
+		return "Dismiss session"
+	}
+	return "Close and dismiss session"
+}
+
+// panelDismiss decides the × of a card. Active sessions, sessions under
 // manual control or in a handoff, and open turns, requests or background work
 // get none; a lost host or a worker that is not responsive gets a disabled
-// one, because their exit cannot be confirmed. On an open idle session the ✕
-// first closes its worker.
+// one, because their exit cannot be confirmed. On an open idle session the ×
+// first closes its worker. The label is only the icon.
 func panelDismiss(s protocol.OverviewSession) *PanelAction {
-	label := "✕"
-	if !s.Closed {
-		label = "Close ✕"
-	}
+	const label = "×"
 	busy := s.Run == protocol.RunRunning || s.Run == protocol.RunStalled || s.Run == protocol.RunWaitingInput || s.Run == protocol.RunWaitingPermission
 	open := false
 	for _, a := range s.Attention {
@@ -218,7 +228,7 @@ func panelDismiss(s protocol.OverviewSession) *PanelAction {
 		return nil
 	case !s.Closed && (busy || open || s.Background.Active()):
 		return nil
-	case s.Stale || s.Health == protocol.HealthUnreachable:
+	case s.Stale || s.HostLost || s.Health == protocol.HealthUnreachable:
 		return &PanelAction{"dismiss", label, false}
 	case !s.Closed && s.Health != protocol.HealthResponsive:
 		return &PanelAction{"dismiss", label, false}

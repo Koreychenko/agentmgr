@@ -155,7 +155,7 @@ func TestPanelBackground(t *testing.T) {
 	}
 }
 
-// The ✕ is offered only for non-active sessions the manager may dismiss;
+// The × is offered only for non-active sessions the manager may dismiss;
 // it is disabled where an exit cannot be confirmed.
 func TestPanelDismiss(t *testing.T) {
 	base := protocol.OverviewSession{SessionID: "s", Run: protocol.RunCompleted, Health: protocol.HealthResponsive, Attention: []string{}}
@@ -176,6 +176,7 @@ func TestPanelDismiss(t *testing.T) {
 		{"unreachable", func(s *protocol.OverviewSession) {
 			s.Health, s.Stale, s.Attention = protocol.HealthUnreachable, true, []string{"unreachable"}
 		}, "off"},
+		{"closed, host lost", func(s *protocol.OverviewSession) { s.Closed, s.Health, s.HostLost = true, protocol.HealthCrashed, true }, "off"},
 		{"unresponsive", func(s *protocol.OverviewSession) { s.Health = protocol.HealthUnresponsive }, "off"},
 		{"failed turn, idle", func(s *protocol.OverviewSession) { s.Run, s.Attention = protocol.RunFailed, []string{"failed"} }, "on"},
 	} {
@@ -191,7 +192,17 @@ func TestPanelDismiss(t *testing.T) {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
 	}
-	if d := panelDismiss(protocol.OverviewSession{Run: protocol.RunCompleted, Health: protocol.HealthResponsive}); d.Label != "Close ✕" {
-		t.Errorf("open label %q", d.Label)
+	// Icon only, whatever it does; the accessible name says what.
+	for _, closed := range []bool{false, true} {
+		s := protocol.OverviewSession{Closed: closed, Run: protocol.RunCompleted, Health: protocol.HealthResponsive}
+		if d := panelDismiss(s); d == nil || d.Label != "×" {
+			t.Errorf("closed=%v: label %+v, want ×", closed, d)
+		}
+	}
+	if n := dismissName(protocol.OverviewSession{}); n != "Close and dismiss session" {
+		t.Errorf("open name %q", n)
+	}
+	if n := dismissName(protocol.OverviewSession{Closed: true}); n != "Dismiss session" {
+		t.Errorf("closed name %q", n)
 	}
 }

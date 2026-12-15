@@ -32,6 +32,10 @@ type OverviewSession struct {
 	// still up: a quiet session's state is current.
 	Stale bool `json:"stale"`
 	Quiet bool `json:"quiet,omitempty"`
+	// HostLost says the session's host is not connected now, also for a
+	// closed session (whose state is final and so never stale): its
+	// supervisor cannot confirm anything about it.
+	HostLost bool `json:"host_lost,omitempty"`
 	// Background is "running" while the worker reports live background
 	// tasks (BackgroundTasks of them) and "unknown" when such work was seen
 	// but cannot be followed now; empty otherwise.

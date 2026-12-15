@@ -88,7 +88,12 @@ var (
 	cardBase = s.Of(s.Padding(10), s.Gap(4), s.Radius(8), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
 		s.Background(s.Palette.Surface))
 	cardAlert = s.Of(cardBase, s.BorderColor(s.Palette.Danger))
-	tones     = map[string]s.Attr{
+	// dismissStyle is the small icon-only × in a card's top-right corner,
+	// square and still large enough to hit.
+	dismissStyle = s.Of(s.Width(26), s.Height(26), s.Padding(0), s.Radius(13), s.BorderWidth(0),
+		s.FontSize(17), s.LineHeight(1), s.AlignSelf(s.Start), s.Shrink(0), s.Background(s.Transparent),
+		s.TextColor(s.Palette.TextMuted), s.Hover(s.Background(s.Palette.Border), s.TextColor(s.Palette.Text)))
+	tones = map[string]s.Attr{
 		"":     s.Of(s.TextColor(s.Hex("#425b65")), s.Background(s.Hex("#edf2f4"))),
 		"good": s.Of(s.TextColor(s.Hex("#17684f")), s.Background(s.Hex("#e4f5ee"))),
 		"warn": s.Of(s.TextColor(s.Hex("#87530c")), s.Background(s.Hex("#fff1d9"))),
@@ -169,7 +174,8 @@ func panelCardView(c PanelCard, note string, control bool, act func(kind, id str
 			ui.Text(c.Title).Style(s.Grow(1), s.Shrink(1), s.FontSize(15), s.FontWeight(s.Bold))
 			ui.Text(c.ID).Style(small)
 			if d := c.Dismiss; control && d != nil {
-				ui.Button(d.Label).Disabled(!d.Enabled).OnClick(func() { act(d.Kind, c.Key) })
+				ui.Button(d.Label).Style(dismissStyle).Label(c.DismissName).Tooltip(c.DismissName).
+					Disabled(!d.Enabled).OnClick(func() { act(d.Kind, c.Key) })
 			}
 		})
 		ui.Text(c.Meta).Style(small)

@@ -57,10 +57,13 @@ func (s *Service) Overview(ctx context.Context) (protocol.Overview, error) {
 	}
 	for i := range list {
 		v := &list[i]
+		// A removed or disconnected host may not have emitted HostLost yet.
+		h, err := s.host(v.Host)
+		if status, ok := h.(hostStatus); err != nil || (ok && !status.Status().Connected) {
+			v.HostLost = true
+		}
 		if !v.Closed {
-			// A removed or disconnected host may not have emitted HostLost yet.
-			h, err := s.host(v.Host)
-			if status, ok := h.(hostStatus); err != nil || (ok && !status.Status().Connected) {
+			if v.HostLost {
 				v.Health = protocol.HealthUnreachable
 			}
 			v.Stale = v.Health == protocol.HealthUnreachable

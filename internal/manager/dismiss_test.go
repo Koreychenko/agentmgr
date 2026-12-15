@@ -21,6 +21,7 @@ type dismissHost struct {
 	mu        sync.Mutex
 	calls     []string
 	worker    bool  // a worker runs for the session
+	procs     []int // other processes using the native session
 	closeErr  error // close_idle refusal
 	connected bool
 	onClose   func() // after an accepted close_idle
@@ -43,7 +44,7 @@ func (h *dismissHost) Call(_ context.Context, op string, _ any, out any) error {
 		}
 		after = h.onClose
 	case link.OpHandoffStatus:
-		*out.(*link.HandoffStatus) = link.HandoffStatus{Instance: "inst", Worker: h.worker}
+		*out.(*link.HandoffStatus) = link.HandoffStatus{Instance: "inst", Worker: h.worker, Procs: h.procs}
 	}
 	return nil
 }
@@ -177,7 +178,13 @@ func TestDismissCrashed(t *testing.T) {
 	if err := dismiss(svc, a.SessionID); protocol.CodeOf(err) != protocol.ErrBusy || !listed(t, svc, a.SessionID) {
 		t.Fatalf("supervisor reports a worker: %v", err)
 	}
-	h.set(func(h *dismissHost) { h.worker = false })
+	// No worker, but a leftover or manually resumed process still uses the
+	// native session: not over either.
+	h.set(func(h *dismissHost) { h.worker, h.procs = false, []int{4242} })
+	if err := dismiss(svc, a.SessionID); protocol.CodeOf(err) != protocol.ErrBusy || !listed(t, svc, a.SessionID) {
+		t.Fatalf("a process uses the native session: %v", err)
+	}
+	h.set(func(h *dismissHost) { h.procs = nil })
 	if err := dismiss(svc, a.SessionID); err != nil || listed(t, svc, a.SessionID) {
 		t.Fatalf("crashed: %v", err)
 	}
@@ -196,6 +203,17 @@ func TestDismissUnreachableRefused(t *testing.T) {
 	for _, id := range []string{a.SessionID, b.SessionID} {
 		if err := dismiss(svc, id); protocol.CodeOf(err) != protocol.ErrHostUnreachable || !listed(t, svc, id) {
 			t.Fatalf("unreachable host: %v", err)
+		}
+	}
+	// The overview tells the panel, so that it disables the ×, also for the
+	// closed (crashed) card.
+	ov, err := svc.Overview(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range ov.Sessions {
+		if !v.HostLost {
+			t.Errorf("%s (closed=%v): host lost not shown", v.SessionID, v.Closed)
 		}
 	}
 	// A lost link recorded on the session, even with the link back up but

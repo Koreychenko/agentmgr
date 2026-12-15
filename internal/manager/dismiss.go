@@ -10,7 +10,7 @@ import (
 )
 
 // Dismissing removes a session's card from the session overview (the local
-// panel's ✕). It never deletes anything: the session, its runs and events
+// panel's ×). It never deletes anything: the session, its runs and events
 // stay in the journal and list_sessions, and the agent's native transcript is
 // untouched. Only a session whose worker is confirmed gone is hidden:
 //
@@ -19,7 +19,7 @@ import (
 //     or background work, checked atomically with stopping it), and the card
 //     stays until the worker's exit is confirmed.
 //   - A closed session is hidden once its supervisor, asked now, confirms
-//     that no worker runs for it.
+//     that no worker and no other process uses its native session.
 //
 // A lost or unknown host, a session under manual control or in a handoff, a
 // running turn, an open request or background work are refused. Stale or
@@ -68,6 +68,11 @@ func (s *Service) DismissSession(ctx context.Context, req protocol.DismissReques
 	}
 	if st.Worker {
 		return resp, protocol.Errorf(protocol.ErrBusy, "a worker still runs for this session on %s; the session stays listed", ses.Host)
+	}
+	// A leftover or manually resumed process using the native session means
+	// it is not over either.
+	if len(st.Procs) > 0 {
+		return resp, protocol.Errorf(protocol.ErrBusy, "processes still use this native session on %s (pids %v); the session stays listed", ses.Host, st.Procs)
 	}
 	err = s.st.InTx(ctx, func(tx *store.Tx) error {
 		ok, err := tx.Dismiss(ses.SessionID)
