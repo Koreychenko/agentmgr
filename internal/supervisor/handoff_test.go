@@ -155,3 +155,29 @@ func (stubWorker) Capabilities() map[string]protocol.Capability                {
 func (stubWorker) Send(context.Context, string, protocol.DeliveryPolicy) error { return nil }
 func (stubWorker) Interrupt(context.Context) error                             { return nil }
 func (stubWorker) Probe(context.Context) error                                 { return nil }
+
+// A terminal opened twice for one take runs two launchers of the same
+// launch: exactly one is admitted, and neither blocks the other's scan.
+func TestDuplicateLauncherOfOneLaunch(t *testing.T) {
+	s := handoffSupervisor(t)
+	s.procs = scanProcs
+	if err := s.handoffExpect(link.HandoffExpect{SessionID: "ses_a", LaunchID: "launch_1", AgentType: protocol.AgentClaude, NativeID: hoNative}); err != nil {
+		t.Fatal(err)
+	}
+	twin := exec.Command("sh", "-c", "sleep 30", "sh", "-native", hoNative, "-launch", "launch_1")
+	if err := twin.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = twin.Process.Kill(); _ = twin.Wait() }()
+	if st := s.handoffStatus(link.HandoffQuery{SessionID: "ses_a", NativeID: hoNative}); len(st.Procs) != 0 {
+		t.Fatalf("the launch's own launcher counted as another process: %+v", st)
+	}
+	reg := link.HandoffRegister{SessionID: "ses_a", LaunchID: "launch_1", NativeID: hoNative, LauncherPID: os.Getpid()}
+	if _, err := s.handoffRegister(reg); err != nil {
+		t.Fatalf("first launcher: %v", err)
+	}
+	reg.LauncherPID = twin.Process.Pid
+	if _, err := s.handoffRegister(reg); err == nil {
+		t.Fatal("second launcher of the same launch admitted")
+	}
+}

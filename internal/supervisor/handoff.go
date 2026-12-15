@@ -78,15 +78,27 @@ func (s *Supervisor) otherProcs(nativeID string) []int {
 			ws.mu.Unlock()
 		}
 	}
+	var launches []string
 	for _, m := range s.manual {
 		for pid := range m.exclude {
 			skip[pid] = true
 		}
+		launches = append(launches, m.launchID)
+	}
+	for _, e := range s.expect {
+		launches = append(launches, e.LaunchID)
 	}
 	s.mu.Unlock()
 	var out []int
 	for _, pid := range found {
-		if !skip[pid] {
+		if skip[pid] {
+			continue
+		}
+		ours := false
+		for _, l := range launches {
+			ours = ours || argvHas(pid, l)
+		}
+		if !ours {
 			out = append(out, pid)
 		}
 	}
@@ -190,7 +202,9 @@ func (s *Supervisor) handoffRegister(in link.HandoffRegister) (link.HandoffGo, e
 	}
 	var others []int
 	for _, pid := range found {
-		if !m.exclude[pid] && pid != os.Getpid() {
+		// Another launcher of this same launch (a terminal opened twice)
+		// is not another user: the authorization below admits only one.
+		if !m.exclude[pid] && pid != os.Getpid() && !argvHas(pid, in.LaunchID) {
 			others = append(others, pid)
 		}
 	}
@@ -322,6 +336,21 @@ func scanProcs(nativeID string) []int {
 		}
 	}
 	return out
+}
+
+// argvHas reports whether a process has arg as one of its arguments (the
+// launcher and the terminal that started it carry their launch ID).
+func argvHas(pid int, arg string) bool {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil || arg == "" {
+		return false
+	}
+	for _, a := range bytes.Split(b, []byte{0}) {
+		if string(a) == arg {
+			return true
+		}
+	}
+	return false
 }
 
 // procStart returns a process's start time (clock ticks since boot), or 0
