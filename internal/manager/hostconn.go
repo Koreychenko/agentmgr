@@ -326,9 +326,23 @@ func (h *HostConn) session(ctx context.Context) error {
 	// Reconcile only once the backlog up to the snapshot is applied, so that
 	// state recorded before it (e.g. background work that ended during the
 	// outage) is never shown as current in between.
-	time.Sleep(200 * time.Millisecond)
-	for wait := time.Now().Add(10 * time.Second); max(applied.Load(), seq) < snap.LastSeq && time.Now().Before(wait) && ctx.Err() == nil; {
-		time.Sleep(20 * time.Millisecond)
+	deadline := time.After(10 * time.Second)
+	tick := 200 * time.Millisecond // let the immediate backlog drain first
+	for {
+		select {
+		case err := <-serveErr:
+			return err // the link died before it caught up: still lost
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline:
+			h.log.Warn("host backlog not applied within 10s; reconciling anyway", "applied", applied.Load(), "snapshot_seq", snap.LastSeq)
+		case <-time.After(tick):
+			if max(applied.Load(), seq) < snap.LastSeq {
+				tick = 20 * time.Millisecond
+				continue
+			}
+		}
+		break
 	}
 	h.mu.Lock()
 	h.lost = false

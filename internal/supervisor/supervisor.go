@@ -417,19 +417,27 @@ func (s *Supervisor) send(ctx context.Context, in link.SendInput) error {
 		ws.mu.Unlock()
 		return protocol.Errorf(protocol.ErrSessionClosed, "session is closing")
 	}
-	busy := ws.run == protocol.RunRunning || ws.run == protocol.RunWaitingInput || ws.run == protocol.RunWaitingPermission || ws.run == protocol.RunStalled
+	// A turn the agent started by itself (or announced) is busy too.
+	busy := turnActive(ws.run) || ws.backgroundLocked().Turn
 	if busy && in.Delivery == protocol.DeliverRejectIfBusy {
 		ws.mu.Unlock()
 		return protocol.Errorf(protocol.ErrBusy, "session has an active run")
 	}
 	w := ws.w
-	ws.mu.Unlock()
-	if err := w.Send(ctx, in.Text, in.Delivery); err != nil {
-		return err
-	}
-	ws.mu.Lock()
+	// The run is marked before the message is written: the turn's init can
+	// reach the pump before Send returns, and must not look like a turn the
+	// agent started by itself.
+	prevID, prevRun, prevStalled := ws.runID, ws.run, ws.stalled
 	ws.runID, ws.run, ws.stalled, ws.lastProgress = in.RunID, protocol.RunRunning, false, time.Now()
 	ws.mu.Unlock()
+	if err := w.Send(ctx, in.Text, in.Delivery); err != nil {
+		ws.mu.Lock()
+		if ws.runID == in.RunID && ws.run == protocol.RunRunning {
+			ws.runID, ws.run, ws.stalled = prevID, prevRun, prevStalled
+		}
+		ws.mu.Unlock()
+		return err
+	}
 	s.emit(ws.sessionID, in.RunID, ws.generation, protocol.EvRunStarted, "message", nil)
 	return nil
 }

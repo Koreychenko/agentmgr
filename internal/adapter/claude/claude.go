@@ -48,6 +48,10 @@ type worker struct {
 	bg        background      // reader goroutine only
 	inTurn    bool            // between a turn's init and its result; reader goroutine only
 	notified  map[string]bool // task runs whose end notification was seen; reader goroutine only
+	// lateNotice: a background task's end was notified during a turn after
+	// its last model output, so Claude Code takes it in a turn of its own
+	// after this one. Reader goroutine only.
+	lateNotice bool
 
 	// Prompt-less resume (returning after a manual takeover): readiness is
 	// the answer to an initialize control request plus a frame confirming
@@ -337,6 +341,7 @@ func (w *worker) handle(f streamFrame) {
 		case "task_notification":
 			w.usage.Subagent(protocol.SubagentUsage{ID: f.TaskID, Status: f.Status, Tokens: f.Usage.TotalTokens})
 			w.emitUsage()
+			wasBackground := w.bg.has(f.TaskID)
 			w.bg.ended(f.TaskID)
 			key := f.TaskID + "/" + f.RunID
 			if w.notified == nil {
@@ -344,6 +349,9 @@ func (w *worker) handle(f streamFrame) {
 			}
 			first := !w.notified[key]
 			w.notified[key] = true
+			if w.inTurn && first && wasBackground {
+				w.lateNotice = true // unless a model call follows in this turn
+			}
 			if !w.inTurn && first { // a repeated notification starts nothing
 				// Claude Code takes a turn of its own on it; announced before
 				// the level drops, so the worker never looks idle in between.
@@ -356,6 +364,7 @@ func (w *worker) handle(f streamFrame) {
 			w.em.Emit(adapter.Event{Kind: adapter.Background, Background: p})
 		}
 	case "assistant":
+		w.lateNotice = false // the model has seen what was notified so far
 		w.em.Emit(adapter.Event{Kind: adapter.Progress})
 		var m struct {
 			ID    string             `json:"id"`
@@ -408,6 +417,10 @@ func (w *worker) handle(f streamFrame) {
 			w.em.Emit(adapter.Event{Kind: adapter.RunFailed, Text: firstNonEmpty(f.Result, strings.Join(f.Errors, "; "), f.Subtype)})
 		default:
 			w.em.Emit(adapter.Event{Kind: adapter.RunCompleted, Text: f.Result})
+		}
+		if w.lateNotice {
+			w.lateNotice = false
+			w.em.Emit(adapter.Event{Kind: adapter.TurnExpected})
 		}
 	}
 }

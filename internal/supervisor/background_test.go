@@ -197,3 +197,60 @@ func TestAnnouncedTurnExpires(t *testing.T) {
 		t.Fatalf("background events %q", got)
 	}
 }
+
+// A message with reject_if_busy is refused during a turn the agent started
+// by itself, and a controller turn is never taken for one of the agent's
+// own, even when its init reaches the pump before Send returns.
+func TestSendDuringOwnTurn(t *testing.T) {
+	s, ws := testSupervisor(t)
+	w := newChanWorker()
+	ws.agentType, ws.w, ws.run = protocol.AgentClaude, w, protocol.RunCompleted
+	pumped := make(chan struct{})
+	go func() { s.pump(ws); close(pumped) }()
+	w.ch <- adapter.Event{Kind: adapter.Ready}
+	w.ch <- adapter.Event{Kind: adapter.TurnExpected}
+	w.ch <- adapter.Event{Kind: adapter.Progress}
+	err := s.send(context.Background(), link.SendInput{SessionID: "ses_1", RunID: "run_2", Text: "x", Delivery: protocol.DeliverRejectIfBusy})
+	if protocol.CodeOf(err) != protocol.ErrBusy {
+		t.Fatalf("reject_if_busy during an announced own turn: %v", err)
+	}
+	w.ch <- adapter.Event{Kind: adapter.RunCompleted} // the own turn ended
+	w.ch <- adapter.Event{Kind: adapter.Progress}
+	// Send blocks; the turn's init is handled before it returns.
+	sw := &blockingSend{chanWorker: w, release: make(chan struct{}), entered: make(chan struct{})}
+	ws.mu.Lock()
+	ws.w = sw
+	ws.mu.Unlock()
+	done := make(chan error)
+	go func() {
+		done <- s.send(context.Background(), link.SendInput{SessionID: "ses_1", RunID: "run_3", Text: "y"})
+	}()
+	<-sw.entered
+	w.ch <- adapter.Event{Kind: adapter.TurnStarted}
+	w.ch <- adapter.Event{Kind: adapter.Progress}
+	close(sw.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	ws.mu.Lock()
+	self := ws.selfTurn
+	ws.mu.Unlock()
+	if self {
+		t.Fatal("the controller's turn was taken for the agent's own")
+	}
+	close(w.ch)
+	close(w.done)
+	<-pumped
+}
+
+type blockingSend struct {
+	*chanWorker
+	release chan struct{}
+	entered chan struct{}
+}
+
+func (b *blockingSend) Send(context.Context, string, protocol.DeliveryPolicy) error {
+	close(b.entered)
+	<-b.release
+	return nil
+}

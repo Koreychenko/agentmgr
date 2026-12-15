@@ -82,6 +82,19 @@ func (b *background) backgrounded(taskID string) {
 	b.edges[taskID] = true
 }
 
+// has reports whether taskID is known as live background work.
+func (b *background) has(taskID string) bool {
+	if b.edges[taskID] {
+		return true
+	}
+	for _, t := range b.level {
+		if t.ID == taskID {
+			return true
+		}
+	}
+	return false
+}
+
 // ended records an edge: the task's end was reported.
 func (b *background) ended(taskID string) {
 	delete(b.edges, taskID)

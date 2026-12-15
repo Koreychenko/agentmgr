@@ -184,3 +184,31 @@ func TestClaudeBackgroundSanitized(t *testing.T) {
 		t.Fatalf("payload %s", b)
 	}
 }
+
+// A background task that ends during a turn after its last model output is
+// taken in a turn of Claude's own after it: announced at the result. One the
+// model sees in the same turn is not.
+func TestClaudeBackgroundNoticeDuringTurn(t *testing.T) {
+	w := newTestWorker()
+	feed(t, w,
+		`{"type":"system","subtype":"init","session_id":"s"}`,
+		`{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a","task_type":"local_bash"},{"task_id":"b","task_type":"local_bash"}]}`,
+		`{"type":"system","subtype":"task_notification","task_id":"a","status":"completed"}`,
+		`{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b","task_type":"local_bash"}]}`,
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"a is done"}]}}`,
+		`{"type":"system","subtype":"task_notification","task_id":"b","status":"completed"}`,
+		`{"type":"system","subtype":"background_tasks_changed","tasks":[]}`,
+		`{"type":"result","subtype":"success","result":"ok"}`,
+		// A foreground task's notification in a turn announces nothing.
+		`{"type":"system","subtype":"init","session_id":"s"}`,
+		`{"type":"system","subtype":"task_started","task_id":"f","is_backgrounded":false}`,
+		`{"type":"system","subtype":"task_notification","task_id":"f","status":"completed"}`,
+		`{"type":"result","subtype":"success","result":"ok"}`,
+	)
+	got := drain(w)
+	want := []string{"ready", "turn", "bg:running a/shell b/shell", "bg:running b/shell", "bg:none", "run:completed", "expect",
+		"turn", "run:completed"}
+	if !eq(got, want) {
+		t.Fatalf("events\n got %q\nwant %q", got, want)
+	}
+}
