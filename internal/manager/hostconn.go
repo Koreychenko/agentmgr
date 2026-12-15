@@ -6,7 +6,9 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -61,6 +63,9 @@ func (h *HostConn) dial(ctx context.Context) (io.Reader, io.Writer, io.Closer, e
 	if len(argv) == 0 && h.hc.Kind == "ssh" {
 		argv = []string{"ssh", "-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
 			h.hc.SSHTarget, h.hc.RemoteBinary, "supervisor", "attach"}
+		if h.hc.RemoteConfig != "" {
+			argv = append(argv, "-config", h.hc.RemoteConfig)
+		}
 	}
 	if len(argv) == 0 { // local embedded supervisor
 		var d net.Dialer
@@ -95,6 +100,40 @@ func (h *HostConn) dial(ctx context.Context) (io.Reader, io.Writer, io.Closer, e
 	})
 	return stdout, stdin, closer, nil
 }
+
+// LaunchCommand returns the local command that runs agentmgr with args on
+// this host: the agentmgr binary itself for the local host, or ssh with a
+// terminal for a remote one. The launcher then runs on the worker's host,
+// as the same user, beside the supervisor that confirms its CLI's exit.
+func (h *HostConn) LaunchCommand(args []string) ([]string, error) {
+	switch {
+	case len(h.hc.Command) > 0:
+		return nil, protocol.Errorf(protocol.ErrCapabilityUnsupported, "host %s uses a custom transport command; manual takeover is not available", h.name)
+	case h.hc.Kind == "ssh":
+		remote := []string{h.hc.RemoteBinary, args[0]}
+		if h.hc.RemoteConfig != "" {
+			remote = append(remote, "-config", h.hc.RemoteConfig)
+		}
+		remote = append(remote, args[1:]...)
+		quoted := make([]string, len(remote))
+		for i, a := range remote {
+			quoted[i] = shellQuote(a)
+		}
+		return []string{"ssh", "-t", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3", h.hc.SSHTarget, strings.Join(quoted, " ")}, nil
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	out := []string{self, args[0]}
+	if h.svc.cfgPath != "" {
+		out = append(out, "-config", h.svc.cfgPath)
+	}
+	return append(out, args[1:]...), nil
+}
+
+// shellQuote quotes s as one POSIX shell word (for the remote ssh command).
+func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 type closerFunc func() error
 

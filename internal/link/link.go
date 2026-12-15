@@ -35,6 +35,14 @@ const (
 	OpWorkerRequest = "worker_request"
 	OpPing          = "ping"
 	OpQuota         = "quota"
+
+	// Session handoff (manager → supervisor).
+	OpRelease       = "handoff_release" // stop an idle worker for a handoff
+	OpHandoffExpect = "handoff_expect"  // authorize one terminal launch
+	OpHandoffStatus = "handoff_status"  // what owns a native session on this host
+	// Session handoff (launcher → supervisor).
+	OpHandoffRegister = "handoff_register"
+	OpHandoffUpdate   = "handoff_update"
 )
 
 // Request bodies.
@@ -46,6 +54,71 @@ type StartWorker struct {
 	AgentType       protocol.AgentType `json:"agent_type"`
 	Cwd             string             `json:"cwd"`
 	Prompt          string             `json:"prompt"`
+	// Generation, if set, is the worker generation chosen by the manager
+	// (used when a worker returns after a handoff, so that events of the
+	// previous worker are recognizably older). An empty Prompt is allowed
+	// only then: the worker resumes and waits without starting a turn.
+	Generation int64 `json:"generation,omitempty"`
+}
+
+// HandoffExpect authorizes one launcher (LaunchID) to run the interactive
+// CLI for a session whose worker has exited.
+type HandoffExpect struct {
+	SessionID string             `json:"session_id"`
+	LaunchID  string             `json:"launch_id"`
+	AgentType protocol.AgentType `json:"agent_type"`
+	NativeID  string             `json:"native_id"`
+	Cwd       string             `json:"cwd"`
+}
+
+// HandoffQuery asks what owns a native session on the host.
+type HandoffQuery struct {
+	SessionID string `json:"session_id"`
+	NativeID  string `json:"native_id"`
+}
+
+// HandoffStatus is the host's view of a session for handoff reconciliation.
+type HandoffStatus struct {
+	Instance      string `json:"instance"`
+	Worker        bool   `json:"worker"`
+	WorkerGen     int64  `json:"worker_gen,omitempty"`
+	WorkerClosing bool   `json:"worker_closing,omitempty"`
+	// LaunchID and CLIPID describe a launcher the supervisor tracks.
+	LaunchID string `json:"launch_id,omitempty"`
+	CLIPID   int    `json:"cli_pid,omitempty"`
+	Expected string `json:"expected,omitempty"` // an authorized launch not yet registered
+	// Procs are other processes of this user whose arguments name the
+	// native session (e.g. a CLI started by hand), excluding the worker and
+	// the tracked launcher and CLI.
+	Procs []int `json:"procs,omitempty"`
+}
+
+// HandoffRegister is sent by the launcher before it starts the CLI (PID 0),
+// or with the CLI's PID to re-attach after the supervisor restarted.
+type HandoffRegister struct {
+	SessionID   string `json:"session_id"`
+	LaunchID    string `json:"launch_id"`
+	NativeID    string `json:"native_id"`
+	LauncherPID int    `json:"launcher_pid"`
+	CLIPID      int    `json:"cli_pid,omitempty"`
+}
+
+// HandoffGo tells the launcher how to run the CLI as the supervisor would:
+// the binary it resolves and the environment that selects the same profile.
+type HandoffGo struct {
+	Binary string   `json:"binary"`
+	Args   []string `json:"args,omitempty"`
+	Env    []string `json:"env,omitempty"`
+}
+
+// HandoffUpdate reports the CLI's PID once started, then its exit.
+type HandoffUpdate struct {
+	SessionID string `json:"session_id"`
+	LaunchID  string `json:"launch_id"`
+	CLIPID    int    `json:"cli_pid,omitempty"`
+	Exited    bool   `json:"exited,omitempty"`
+	ExitCode  *int   `json:"exit_code,omitempty"`
+	Detail    string `json:"detail,omitempty"`
 }
 
 type SendInput struct {

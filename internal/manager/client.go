@@ -142,6 +142,22 @@ func (c *Client) Quota(ctx context.Context, host string) (out protocol.QuotaView
 	return
 }
 
+// TakeControl, ReturnControl and CheckControl drive a manual takeover.
+func (c *Client) TakeControl(ctx context.Context, id string) (out protocol.HandoffResponse, err error) {
+	err = c.do(ctx, http.MethodPost, "/v1/handoff/take", protocol.HandoffRequest{SessionID: id}, &out)
+	return
+}
+
+func (c *Client) ReturnControl(ctx context.Context, id string) (out protocol.HandoffResponse, err error) {
+	err = c.do(ctx, http.MethodPost, "/v1/handoff/return", protocol.HandoffRequest{SessionID: id}, &out)
+	return
+}
+
+func (c *Client) CheckControl(ctx context.Context, id string) (out protocol.HandoffResponse, err error) {
+	err = c.do(ctx, http.MethodPost, "/v1/handoff/check", protocol.HandoffRequest{SessionID: id}, &out)
+	return
+}
+
 func (c *Client) Overview(ctx context.Context) (out protocol.Overview, err error) {
 	err = c.do(ctx, http.MethodGet, "/v1/overview", nil, &out)
 	return

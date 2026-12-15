@@ -76,6 +76,11 @@ func NewHandler(svc *Service, log *slog.Logger) http.Handler {
 		v, err := svc.Quota(r.Context(), r.URL.Query().Get("host"))
 		h.reply(w, v, err)
 	})
+	// Manual takeover: privileged, on this 0600 socket only. The overview
+	// listener and its viewers never reach these.
+	mux.HandleFunc("POST /v1/handoff/take", jsonCmd(h, svc.TakeControl))
+	mux.HandleFunc("POST /v1/handoff/return", jsonCmd(h, svc.ReturnControl))
+	mux.HandleFunc("POST /v1/handoff/check", jsonCmd(h, svc.CheckControl))
 	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, r *http.Request) { h.reply(w, protocol.OK{OK: true}, nil) })
 	return mux
 }

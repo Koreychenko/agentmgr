@@ -60,7 +60,8 @@ commands:
   host add|remove|list  manage remote worker hosts (ssh)
   status              print sessions known to the manager
   overview            serve a read-only session overview on 127.0.0.1
-  overview --ui       open the read-only overview in a native window (gui builds)
+  overview --ui       open the overview in a native window (gui builds), with manual takeover
+  handoff-run         terminal launcher of a manual takeover (started by the panel; internal)
   version             print the version
 `
 
@@ -178,6 +179,8 @@ func run(ctx context.Context, cmd string, args []string) error {
 		return hostCmd(ctx, config.DefaultPath(), args)
 	case "overview":
 		return overviewCmd(ctx, fs, cfgPath, args, false)
+	case "handoff-run":
+		return handoffRunCmd(ctx, fs, cfgPath, args)
 	case "status":
 		_ = fs.Parse(args)
 		cfg, err := config.Load(*cfgPath)
@@ -217,7 +220,11 @@ func newSupervisor(cfg config.Config, log *slog.Logger) (*supervisor.Supervisor,
 		protocol.AgentHermes:   hermes.Starter(cfg.HermesBinary),
 		protocol.AgentOpenCode: opencode.Starter(cfg.OpenCodeBinary),
 	}
-	return supervisor.New(cfg, starters, self, log.With("component", "supervisor")), nil
+	sup := supervisor.New(cfg, starters, self, log.With("component", "supervisor"))
+	for agent, fn := range interactiveCLIs(cfg) {
+		sup.SetInteractive(agent, fn)
+	}
+	return sup, nil
 }
 
 func runSupervisor(ctx context.Context, cfg config.Config, log *slog.Logger) error {
@@ -256,9 +263,14 @@ func serve(ctx context.Context, cfg config.Config, cfgPath string, log *slog.Log
 	}()
 
 	svc := manager.New(st, cfg, log.With("component", "manager"))
+	svc.SetConfigPath(cfgPath)
 	if err := svc.RecordStartup(ctx); err != nil {
 		log.Error("record startup", "err", err)
 	}
+	if err := svc.RecordHandoffStartup(ctx); err != nil {
+		log.Error("record handoff startup", "err", err)
+	}
+	go svc.RunControlWatch(ctx)
 	hosts := map[string]manager.HostLink{}
 	for name, hc := range cfg.Hosts {
 		h := manager.NewHostConn(name, hc, cfg, svc, log.With("component", "hostconn"))

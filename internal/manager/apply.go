@@ -29,6 +29,10 @@ func (s *Service) ApplyHostEvent(ctx context.Context, host, instance string, ev 
 		if err != nil {
 			return err
 		}
+		if handled, err := s.applyControlEvent(tx, &ses, ev); handled || err != nil {
+			appended = err == nil
+			return err
+		}
 		if ses.Generation != 0 && ev.Generation != 0 && ev.Generation < ses.Generation {
 			s.log.Info("dropping stale-generation event", "session", ses.SessionID, "type", ev.Type)
 			return nil
@@ -145,6 +149,7 @@ func (s *Service) ApplyHostEvent(ctx context.Context, host, instance string, ev 
 
 // HostLost marks every open session of host as unreachable (once per outage).
 func (s *Service) HostLost(ctx context.Context, host string, since time.Time) error {
+	s.controlLost(ctx, host)
 	return s.hostEvent(ctx, host, func(ses *store.Session) (protocol.EventType, string, any, bool) {
 		if ses.Health == protocol.HealthUnreachable {
 			return "", "", nil, false
@@ -165,6 +170,9 @@ func (s *Service) HostRestored(ctx context.Context, host string, snap link.Snaps
 	var crashed []string
 	err := s.hostEvent(ctx, host, func(ses *store.Session) (protocol.EventType, string, any, bool) {
 		w, ok := alive[ses.SessionID]
+		if ses.Control != protocol.ControlWorker {
+			return "", "", nil, false // reconciled below
+		}
 		switch {
 		case ok && ses.Health == protocol.HealthUnreachable:
 			ses.Health = protocol.HealthResponsive
@@ -196,6 +204,7 @@ func (s *Service) HostRestored(ctx context.Context, host string, snap link.Snaps
 		}
 		s.signal()
 	}
+	s.reconcileHost(ctx, host)
 	return nil
 }
 

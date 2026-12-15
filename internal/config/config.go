@@ -45,6 +45,9 @@ type Host struct {
 	// RemoteBinary is the agentmgr path on the remote host, relative to the
 	// remote home directory unless absolute. Defaults to DefaultRemoteBinary.
 	RemoteBinary string `json:"remote_binary,omitempty"`
+	// RemoteConfig, if set, is the agentmgr config file on the remote host
+	// (passed as -config to its supervisor attach and handoff launcher).
+	RemoteConfig string `json:"remote_config,omitempty"`
 	// Command overrides the transport argv entirely (used for testing).
 	Command []string `json:"command,omitempty"`
 }

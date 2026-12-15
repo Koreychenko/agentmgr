@@ -395,6 +395,10 @@ type SessionView struct {
 	Actions         []string            `json:"actions,omitempty"`
 	Closed          bool                `json:"closed"`
 	Usage           *Usage              `json:"usage,omitempty"`
+	// Control is empty while the agentmgr worker owns the session; see Control.
+	Control       Control `json:"control,omitempty"`
+	ControlNote   string  `json:"control_note,omitempty"`
+	ControlDetail string  `json:"control_detail,omitempty"`
 }
 
 // HostView is a configured worker host and the state of its link.
@@ -457,4 +461,69 @@ type Snapshot struct {
 	Sessions     []SessionView `json:"sessions"`
 	LastSequence int64         `json:"last_sequence"`
 	Acked        int64         `json:"acked"`
+}
+
+// Control says who may drive a session's native agent session. The empty
+// value is the agentmgr worker; every other state blocks new dispatch (send,
+// answers, permissions, interrupts) until the worker is ready again.
+type Control string
+
+const (
+	ControlWorker Control = ""
+	// ControlReleasing: the idle worker was asked to exit for a handoff.
+	ControlReleasing Control = "releasing"
+	// ControlParked: no worker and no terminal CLI use the session (confirmed).
+	ControlParked Control = "parked"
+	// ControlLaunching: a terminal launch is authorized; the CLI has not reported yet.
+	ControlLaunching Control = "launching"
+	// ControlManual: the official interactive CLI runs in a terminal.
+	ControlManual Control = "manual"
+	// ControlReturning: a worker is resuming the native session.
+	ControlReturning Control = "returning"
+	// ControlUncertain: ownership could not be confirmed (host lost, restart,
+	// launch timeout); nothing proceeds until reconciliation confirms it.
+	ControlUncertain Control = "uncertain"
+)
+
+// EvControlChanged records a handoff state change. It is bookkeeping for
+// the controller; dispatch to the session is rejected while it is not
+// worker-controlled.
+const EvControlChanged EventType = "control.changed"
+
+// Host events reported by the handoff launcher through a supervisor.
+const (
+	EvHandoffCLIStarted EventType = "handoff.cli_started"
+	EvHandoffCLIExited  EventType = "handoff.cli_exited"
+)
+
+// ControlPayload is the payload of control.changed.
+type ControlPayload struct {
+	Control Control `json:"control"`
+	Note    string  `json:"note,omitempty"`
+}
+
+// HandoffCLIPayload is the payload of the handoff.cli_* host events.
+type HandoffCLIPayload struct {
+	LaunchID string `json:"launch_id"`
+	PID      int    `json:"pid,omitempty"`
+	ExitCode *int   `json:"exit_code,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+}
+
+// HandoffRequest asks to take or return control of a session (privileged,
+// local manager socket only).
+type HandoffRequest struct {
+	SessionID string `json:"session_id"`
+}
+
+// HandoffResponse describes the session's control after a handoff request.
+// Launch is set when a terminal should be opened to run the CLI; Title names
+// that terminal so an existing one can be focused instead of opening another.
+type HandoffResponse struct {
+	SessionID string   `json:"session_id"`
+	Control   Control  `json:"control"`
+	Note      string   `json:"note,omitempty"`
+	Detail    string   `json:"detail,omitempty"`
+	Title     string   `json:"title,omitempty"`
+	Launch    []string `json:"launch,omitempty"`
 }

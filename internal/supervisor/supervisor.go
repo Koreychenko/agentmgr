@@ -32,6 +32,15 @@ type Supervisor struct {
 
 	mu      sync.Mutex
 	workers map[string]*wstate
+	// Handoff: authorized terminal launches and tracked interactive CLIs,
+	// by agentmgr session id (see handoff.go).
+	expect map[string]link.HandoffExpect
+	manual map[string]*manualCLI
+	// procs lists other processes using a native session (tests replace it).
+	procs func(nativeID string) []int
+	// interactive builds each agent's official interactive CLI command
+	// continuing a native session; agents without one cannot be taken over.
+	interactive map[protocol.AgentType]Interactive
 	journal []link.HostEvent
 	seq     int64
 	notify  chan struct{} // closed and replaced on every append
@@ -40,9 +49,13 @@ type Supervisor struct {
 // New creates a supervisor. self is the agentmgr executable path.
 func New(cfg config.Config, starters map[protocol.AgentType]adapter.Starter, self string, log *slog.Logger) *Supervisor {
 	return &Supervisor{
+		interactive: map[protocol.AgentType]Interactive{},
 		cfg: cfg, starters: starters, self: self, log: log,
 		instance: uuid.NewString(),
 		workers:  map[string]*wstate{},
+		expect:   map[string]link.HandoffExpect{},
+		manual:   map[string]*manualCLI{},
+		procs:    scanProcs,
 		notify:   make(chan struct{}),
 	}
 }
@@ -67,6 +80,7 @@ type wstate struct {
 	runID        string
 	run          protocol.RunState
 	closing      bool
+	handoff      bool // closing to hand the session to the interactive CLI
 	pending      map[string]*pendingReq // question_id/permission_id -> request
 	lastProgress time.Time
 	toolsActive  int
@@ -201,6 +215,36 @@ func (s *Supervisor) Handle(ctx context.Context, op string, body json.RawMessage
 			return nil, err
 		}
 		return nil, s.close(in.SessionID)
+	case link.OpRelease:
+		var in link.SessionRef
+		if err := json.Unmarshal(body, &in); err != nil {
+			return nil, err
+		}
+		return nil, s.release(in.SessionID)
+	case link.OpHandoffExpect:
+		var in link.HandoffExpect
+		if err := json.Unmarshal(body, &in); err != nil {
+			return nil, err
+		}
+		return nil, s.handoffExpect(in)
+	case link.OpHandoffStatus:
+		var in link.HandoffQuery
+		if err := json.Unmarshal(body, &in); err != nil {
+			return nil, err
+		}
+		return s.handoffStatus(in), nil
+	case link.OpHandoffRegister:
+		var in link.HandoffRegister
+		if err := json.Unmarshal(body, &in); err != nil {
+			return nil, err
+		}
+		return s.handoffRegister(in)
+	case link.OpHandoffUpdate:
+		var in link.HandoffUpdate
+		if err := json.Unmarshal(body, &in); err != nil {
+			return nil, err
+		}
+		return nil, s.handoffUpdate(in)
 	case link.OpSnapshot:
 		return s.snapshot(), nil
 	case link.OpPing:
@@ -253,6 +297,14 @@ func (s *Supervisor) start(in link.StartWorker) error {
 	if starter == nil {
 		return protocol.Errorf(protocol.ErrInvalidArgument, "unknown agent_type %q", in.AgentType)
 	}
+	if in.Prompt == "" && (s.interactive[in.AgentType] == nil || in.ResumeSessionID == "" || in.Generation == 0) {
+		return protocol.Errorf(protocol.ErrInvalidArgument, "a prompt is required")
+	}
+	// Scan before taking the lock; the scan reads /proc.
+	var procs []int
+	if s.interactive[in.AgentType] != nil && in.ResumeSessionID != "" {
+		procs = s.procs(in.ResumeSessionID)
+	}
 	s.mu.Lock()
 	if _, ok := s.workers[in.SessionID]; ok {
 		s.mu.Unlock()
@@ -265,10 +317,21 @@ func (s *Supervisor) start(in link.StartWorker) error {
 				return protocol.Errorf(protocol.ErrBusy, "native session already managed by %s", other.sessionID)
 			}
 		}
+		if err := s.handoffConflictLocked(in.ResumeSessionID, procs); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+	}
+	gen, run := in.Generation, protocol.RunRunning
+	if gen == 0 {
+		gen = time.Now().UnixNano()
+	}
+	if in.Prompt == "" {
+		run = protocol.RunIdle
 	}
 	ws := &wstate{agentType: in.AgentType, nativeID: in.ResumeSessionID,
-		sessionID: in.SessionID, generation: time.Now().UnixNano(), startedAt: time.Now(),
-		runID: in.RunID, run: protocol.RunRunning, pending: map[string]*pendingReq{}, lastProgress: time.Now()}
+		sessionID: in.SessionID, generation: gen, startedAt: time.Now(),
+		runID: in.RunID, run: run, pending: map[string]*pendingReq{}, lastProgress: time.Now()}
 	s.workers[in.SessionID] = ws
 	s.mu.Unlock()
 
@@ -289,7 +352,9 @@ func (s *Supervisor) start(in link.StartWorker) error {
 		ws.mu.Lock()
 		ws.w = w
 		ws.mu.Unlock()
-		s.emit(in.SessionID, in.RunID, ws.generation, protocol.EvRunStarted, "initial_prompt", nil)
+		if in.Prompt != "" {
+			s.emit(in.SessionID, in.RunID, ws.generation, protocol.EvRunStarted, "initial_prompt", nil)
+		}
 		go s.watch(ws)
 		s.pump(ws)
 	}()
@@ -377,6 +442,48 @@ func (s *Supervisor) close(sessionID string) error {
 	if w == nil {
 		return nil
 	}
+	s.stop(w)
+	return nil
+}
+
+// release stops an idle worker so that its native session can be handed to
+// the interactive CLI. It refuses, changing nothing, while a turn runs or a
+// question or permission is open; it never interrupts.
+func (s *Supervisor) release(sessionID string) error {
+	ws, err := s.worker(sessionID)
+	if err != nil {
+		return err
+	}
+	ws.mu.Lock()
+	switch {
+	case s.interactive[ws.agentType] == nil:
+		ws.mu.Unlock()
+		return protocol.Errorf(protocol.ErrCapabilityUnsupported, "manual takeover is not available for %s workers", ws.agentType)
+	case ws.closing && ws.handoff:
+		ws.mu.Unlock()
+		return nil // already releasing
+	case ws.closing:
+		ws.mu.Unlock()
+		return protocol.Errorf(protocol.ErrSessionClosed, "session is closing")
+	case ws.w == nil || !ws.ready:
+		ws.mu.Unlock()
+		return protocol.Errorf(protocol.ErrBusy, "worker is still starting")
+	case ws.waiting():
+		ws.mu.Unlock()
+		return protocol.Errorf(protocol.ErrBusy, "a question or permission request is open")
+	case ws.run == protocol.RunRunning || ws.run == protocol.RunStalled || ws.run == protocol.RunWaitingInput || ws.run == protocol.RunWaitingPermission:
+		ws.mu.Unlock()
+		return protocol.Errorf(protocol.ErrBusy, "a turn is running; wait until it ends")
+	}
+	ws.closing, ws.handoff = true, true
+	w := ws.w
+	ws.mu.Unlock()
+	s.stop(w)
+	return nil
+}
+
+// stop closes the worker's input and escalates to signals after the grace period.
+func (s *Supervisor) stop(w adapter.Worker) {
 	_ = w.Close()
 	grace := s.cfg.Timeouts.CloseGrace.D()
 	go func() {
@@ -395,7 +502,6 @@ func (s *Supervisor) close(sessionID string) error {
 			w.Kill(syscall.SIGKILL)
 		}
 	}()
-	return nil
 }
 
 // exited returns a channel closed when the worker process has exited.
@@ -550,7 +656,7 @@ func (s *Supervisor) exited(ws *wstate) {
 	st := ws.w.Exit()
 	s.flushUsage(ws, true)
 	ws.mu.Lock()
-	closing, run, runID := ws.closing, ws.run, ws.runID
+	closing, handoff, run, runID := ws.closing, ws.handoff, ws.run, ws.runID
 	pending := ws.pending
 	ws.pending = map[string]*pendingReq{}
 	ws.mu.Unlock()
@@ -575,7 +681,11 @@ func (s *Supervisor) exited(ws *wstate) {
 		if active {
 			s.emit(ws.sessionID, runID, ws.generation, protocol.EvRunCancelled, "session_closed", nil)
 		}
-		s.emit(ws.sessionID, "", ws.generation, protocol.EvSessionExited, "closed_by_controller", fp)
+		reason := "closed_by_controller"
+		if handoff {
+			reason = "released_for_handoff"
+		}
+		s.emit(ws.sessionID, "", ws.generation, protocol.EvSessionExited, reason, fp)
 		return
 	}
 	if active {

@@ -29,6 +29,10 @@ type OverviewSession struct {
 	Stale         bool               `json:"stale"`
 	Attention     []string           `json:"attention"`
 	Milestone     *OverviewMilestone `json:"milestone,omitempty"`
+	// Control is the handoff state (empty: worker). ControlNote is one of a
+	// fixed set of codes, never free text.
+	Control     Control `json:"control,omitempty"`
+	ControlNote string  `json:"control_note,omitempty"`
 }
 
 // OverviewMilestone describes a recorded fact, never a worker's free-form output.

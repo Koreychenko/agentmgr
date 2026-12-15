@@ -45,7 +45,17 @@ type worker struct {
 	interrupt bool
 	ready     bool // touched only by the reader goroutine
 	usage     adapter.UsageTracker
+
+	// Prompt-less resume (returning after a manual takeover): readiness is
+	// the answer to an initialize control request plus a frame confirming
+	// the resumed session ID; no turn is started. Reader goroutine only.
+	quiet       bool
+	initOK      bool
+	sawResumeID bool
 }
+
+// initRequestID is the control request that confirms a prompt-less resume.
+const initRequestID = "am_init"
 
 func start(binary, mode string, spec adapter.StartSpec) (*worker, error) {
 	cfg := map[string]any{"mcpServers": map[string]any{
@@ -65,6 +75,10 @@ func start(binary, mode string, spec adapter.StartSpec) (*worker, error) {
 		return nil, err
 	}
 	settingsPath := filepath.Join(dir, "settings.json")
+	if spec.Prompt == "" && spec.ResumeSessionID == "" {
+		_ = os.RemoveAll(dir)
+		return nil, fmt.Errorf("a prompt is required to start a new session")
+	}
 	b, _ = json.Marshal(hookSettings(spec))
 	if err := os.WriteFile(settingsPath, b, 0o600); err != nil {
 		_ = os.RemoveAll(dir)
@@ -96,9 +110,17 @@ func start(binary, mode string, spec adapter.StartSpec) (*worker, error) {
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("start claude: %w", err)
 	}
-	w := &worker{proc: p, em: adapter.NewEmitter(), cfgPath: dir, resumeID: spec.ResumeSessionID, usage: adapter.UsageTracker{SubagentsCounted: true}}
+	w := &worker{proc: p, em: adapter.NewEmitter(), cfgPath: dir, resumeID: spec.ResumeSessionID, usage: adapter.UsageTracker{SubagentsCounted: true},
+		quiet: spec.Prompt == ""}
 	go w.read()
-	if err := w.Send(context.Background(), spec.Prompt, protocol.DeliverQueue); err != nil {
+	send := func() error { return w.Send(context.Background(), spec.Prompt, protocol.DeliverQueue) }
+	if w.quiet {
+		send = func() error {
+			return w.proc.WriteJSON(map[string]any{"type": "control_request", "request_id": initRequestID,
+				"request": map[string]any{"subtype": "initialize"}})
+		}
+	}
+	if err := send(); err != nil {
 		w.Kill(syscall.SIGKILL)
 		return nil, err
 	}
@@ -115,15 +137,24 @@ const permissionHookTimeout = 24 * 60 * 60 // seconds
 // project's settings, so their permission rules (deny and ask first) and
 // their own hooks stay in force; it changes no permission mode or rule.
 // Without a decision from a hook a headless worker denies the request.
+//
+// A prompt-less resume also gets a no-op SessionStart hook: its hook frames
+// carry the session ID, which confirms the resumed session before any turn.
 func hookSettings(spec adapter.StartSpec) map[string]any {
 	command := strings.Join([]string{shellQuote(spec.SelfBinary), "worker-tools", "--permission-hook",
 		"--session", shellQuote(spec.SessionID), "--socket", shellQuote(spec.SupervisorSocket)}, " ")
-	return map[string]any{"hooks": map[string]any{
+	hooks := map[string]any{
 		"PermissionRequest": []any{map[string]any{
 			"matcher": "*",
 			"hooks":   []any{map[string]any{"type": "command", "command": command, "timeout": permissionHookTimeout}},
 		}},
-	}}
+	}
+	if spec.Prompt == "" {
+		hooks["SessionStart"] = []any{map[string]any{
+			"hooks": []any{map[string]any{"type": "command", "command": "true"}},
+		}}
+	}
+	return map[string]any{"hooks": hooks}
 }
 
 // shellQuote quotes s as one POSIX shell word.
@@ -216,8 +247,13 @@ func (w *worker) read() {
 		if json.Unmarshal(line, &f) != nil {
 			return
 		}
-		if w.resumeID != "" && !w.ready && f.Type == "system" && f.Subtype == "init" && f.SessionID != w.resumeID {
+		if w.resumeID != "" && !w.ready && f.SessionID != "" && f.SessionID != w.resumeID {
+			// Never adopt a different (forked or new) native session.
 			w.Kill(syscall.SIGKILL)
+			return
+		}
+		if w.quiet && !w.ready {
+			w.quietStartup(f, line)
 			return
 		}
 		w.handle(f)
@@ -225,6 +261,37 @@ func (w *worker) read() {
 	w.proc.Wait()
 	_ = os.RemoveAll(w.cfgPath)
 	w.em.Close()
+}
+
+// quietStartup waits for a prompt-less resume to be confirmed: the
+// initialize answer and a frame naming the resumed session.
+func (w *worker) quietStartup(f streamFrame, line []byte) {
+	if f.SessionID == w.resumeID {
+		w.sawResumeID = true
+	}
+	if f.Type == "control_response" {
+		var r struct {
+			Response struct {
+				Subtype   string `json:"subtype"`
+				RequestID string `json:"request_id"`
+			} `json:"response"`
+		}
+		if json.Unmarshal(line, &r) == nil && r.Response.RequestID == initRequestID {
+			if r.Response.Subtype != "success" {
+				w.Kill(syscall.SIGKILL)
+				return
+			}
+			w.initOK = true
+		}
+	}
+	if f.Type == "result" { // e.g. "No conversation found": the resume failed
+		w.Kill(syscall.SIGKILL)
+		return
+	}
+	if w.initOK && w.sawResumeID {
+		w.ready = true
+		w.em.Emit(adapter.Event{Kind: adapter.Ready, NativeSessionID: w.resumeID})
+	}
 }
 
 func (w *worker) handle(f streamFrame) {

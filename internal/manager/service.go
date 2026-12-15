@@ -44,12 +44,21 @@ type Service struct {
 	// including changes that append no journal event.
 	state          chan struct{}
 	overviewTiming overviewTiming
+
+	// sessionLocks serialize dispatch (send, interrupt, close) with
+	// handoff transitions per session; see handoff.go.
+	sessionLocks  sync.Map
+	handoffTiming handoffTiming
+	cfgPath       string // passed to local handoff launchers
 }
+
+// SetConfigPath records the manager's config file for local launchers.
+func (s *Service) SetConfigPath(p string) { s.cfgPath = p }
 
 // New creates the service. Hosts are attached later with SetHosts.
 func New(st *store.Store, cfg config.Config, log *slog.Logger) *Service {
 	return &Service{st: st, cfg: cfg, log: log, hosts: map[string]HostLink{}, notify: make(chan struct{}), state: make(chan struct{}),
-		overviewTiming: defaultOverviewTiming}
+		overviewTiming: defaultOverviewTiming, handoffTiming: defaultHandoffTiming}
 }
 
 // SetHosts installs host links (called once at startup).
@@ -218,6 +227,18 @@ func (s *Service) StartSession(ctx context.Context, req protocol.StartSessionReq
 	if err != nil {
 		return protocol.StartSessionResponse{}, err
 	}
+	if req.ResumeSessionID != "" {
+		list, err := s.st.ListSessions(ctx, false)
+		if err != nil {
+			return protocol.StartSessionResponse{}, err
+		}
+		for _, o := range list {
+			if o.AgentType == req.AgentType && o.NativeSessionID == req.ResumeSessionID && o.Control != protocol.ControlWorker {
+				return protocol.StartSessionResponse{}, protocol.Errorf(protocol.ErrBusy,
+					"native session is handed off from %s (%s); return control to that session instead", o.SessionID, o.Control)
+			}
+		}
+	}
 	return command(ctx, s, req.CommandID, "start_session", req, func() (protocol.StartSessionResponse, error) {
 		resp := protocol.StartSessionResponse{SessionID: protocol.NewID("ses"), RunID: protocol.NewID("run"), CommandID: req.CommandID}
 		ses := store.Session{SessionID: resp.SessionID, AgentType: req.AgentType, Host: req.Host, Cwd: filepath.Clean(req.Cwd),
@@ -282,6 +303,9 @@ func (s *Service) openSession(ctx context.Context, id string) (store.Session, Ho
 	if ses.Closed || ses.Closing {
 		return ses, nil, protocol.Errorf(protocol.ErrSessionClosed, "session %s is closed", id)
 	}
+	if ses.Control != protocol.ControlWorker {
+		return ses, nil, manualErr(ses.Control)
+	}
 	h, err := s.host(ses.Host)
 	return ses, h, err
 }
@@ -297,6 +321,9 @@ func (s *Service) SendMessage(ctx context.Context, req protocol.SendMessageReque
 	if req.Delivery == "" {
 		req.Delivery = protocol.DeliverQueue
 	}
+	// Held until the run is recorded, so a takeover sees it as running.
+	unlock := s.lockSession(req.SessionID)
+	defer unlock()
 	ses, h, err := s.openSession(ctx, req.SessionID)
 	if err != nil {
 		return protocol.SendMessageResponse{}, err
@@ -381,6 +408,9 @@ func (s *Service) resolveRequest(ctx context.Context, id, kind, resolution strin
 		if err != nil {
 			return err
 		}
+		if ses.Control != protocol.ControlWorker {
+			return manualErr(ses.Control)
+		}
 		if ses.Run == protocol.RunWaitingInput || ses.Run == protocol.RunWaitingPermission {
 			ses.Run = protocol.RunRunning
 			if err := tx.SaveSession(ses); err != nil {
@@ -414,6 +444,8 @@ func (s *Service) InterruptRun(ctx context.Context, req protocol.InterruptRunReq
 	if err != nil {
 		return protocol.OK{}, err
 	}
+	unlock := s.lockSession(run.SessionID)
+	defer unlock()
 	ses, h, err := s.openSession(ctx, run.SessionID)
 	if err != nil {
 		return protocol.OK{}, err
@@ -429,12 +461,22 @@ func (s *Service) InterruptRun(ctx context.Context, req protocol.InterruptRunReq
 // CloseSession asks the worker to exit; the session is closed on session.exited.
 func (s *Service) CloseSession(ctx context.Context, req protocol.CloseSessionRequest) (protocol.OK, error) {
 	return command(ctx, s, req.CommandID, "close_session", req, func() (protocol.OK, error) {
+		unlock := s.lockSession(req.SessionID)
+		defer unlock()
 		ses, err := s.st.GetSession(ctx, req.SessionID)
 		if err != nil {
 			return protocol.OK{}, err
 		}
 		if ses.Closed {
 			return protocol.OK{OK: true}, nil
+		}
+		switch ses.Control {
+		case protocol.ControlWorker:
+		case protocol.ControlParked:
+			// Confirmed: neither a worker nor the CLI uses the session.
+			return protocol.OK{OK: true}, s.markClosed(ctx, ses.SessionID, "closed_while_parked")
+		default:
+			return protocol.OK{}, manualErr(ses.Control)
 		}
 		h, err := s.host(ses.Host)
 		if err != nil {
@@ -501,7 +543,8 @@ func (s *Service) closeSessionTx(tx *store.Tx, ses *store.Session, reason string
 func (s *Service) view(ctx context.Context, ses store.Session) (protocol.SessionView, error) {
 	v := protocol.SessionView{SessionID: ses.SessionID, NativeSessionID: ses.NativeSessionID, AgentType: ses.AgentType,
 		Host: ses.Host, Cwd: ses.Cwd, Generation: ses.Generation, Health: ses.Health, Run: ses.Run, Outcome: ses.Outcome,
-		CurrentRunID: ses.CurrentRunID, LastContactAt: ses.LastContactAt, Closed: ses.Closed}
+		CurrentRunID: ses.CurrentRunID, LastContactAt: ses.LastContactAt, Closed: ses.Closed,
+		Control: ses.Control, ControlNote: ses.ControlNote, ControlDetail: ses.ControlDetail}
 	reqs, err := s.st.OpenRequests(ctx, ses.SessionID)
 	if err != nil {
 		return v, err
@@ -525,7 +568,12 @@ func (s *Service) view(ctx context.Context, ses store.Session) (protocol.Session
 			v.OpenPermissions = append(v.OpenPermissions, p)
 		}
 	}
-	if !ses.Closed {
+	switch {
+	case ses.Closed:
+	case ses.Control == protocol.ControlParked:
+		v.Actions = append(v.Actions, "close_session")
+	case ses.Control != protocol.ControlWorker:
+	default:
 		v.Actions = append(v.Actions, "send_message", "close_session")
 		if len(v.OpenQuestions) > 0 {
 			v.Actions = append(v.Actions, "answer_question")

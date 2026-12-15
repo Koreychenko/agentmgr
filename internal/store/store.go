@@ -115,7 +115,47 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
+	if err := addColumns(ctx, db, "sessions", sessionControlColumns); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
 	return &Store{db: db}, nil
+}
+
+// sessionControlColumns hold the handoff state of a session (see protocol.Control).
+var sessionControlColumns = [][2]string{
+	{"control", "TEXT NOT NULL DEFAULT ''"},
+	{"control_note", "TEXT NOT NULL DEFAULT ''"},
+	{"control_detail", "TEXT NOT NULL DEFAULT ''"},
+	{"control_since", "TEXT NOT NULL DEFAULT ''"},
+	{"launch_id", "TEXT NOT NULL DEFAULT ''"},
+	{"cli_pid", "INTEGER NOT NULL DEFAULT 0"},
+}
+
+// addColumns adds missing columns to an existing table.
+func addColumns(ctx context.Context, db *sql.DB, table string, cols [][2]string) error {
+	rows, err := db.QueryContext(ctx, `SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			rows.Close()
+			return err
+		}
+		have[n] = true
+	}
+	rows.Close()
+	for _, c := range cols {
+		if !have[c[0]] {
+			if _, err := db.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN `+c[0]+` `+c[1]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Close closes the database.
@@ -310,6 +350,21 @@ type Session struct {
 	LastContactAt   time.Time
 	Closing         bool
 	Closed          bool
+	// Handoff state; see protocol.Control.
+	Control       protocol.Control
+	ControlNote   string
+	ControlDetail string
+	ControlSince  time.Time
+	LaunchID      string
+	CLIPID        int
+}
+
+// SetControl moves the session to control state c, stamping when it entered it.
+func (s *Session) SetControl(c protocol.Control, note, detail string) {
+	if s.Control != c {
+		s.ControlSince = time.Now()
+	}
+	s.Control, s.ControlNote, s.ControlDetail = c, note, detail
 }
 
 // InsertSession creates a session. Any number of open sessions may share a host+cwd.
@@ -319,7 +374,8 @@ func (t *Tx) InsertSession(s Session) error {
 	return err
 }
 
-const sessionCols = `session_id, agent_type, host, cwd, native_session_id, generation, health, run_state, outcome, current_run_id, capabilities, last_contact_at, closing, closed_at`
+const sessionCols = `session_id, agent_type, host, cwd, native_session_id, generation, health, run_state, outcome, current_run_id, capabilities, last_contact_at, closing, closed_at,
+	control, control_note, control_detail, control_since, launch_id, cli_pid`
 
 type scanner interface{ Scan(...any) error }
 
@@ -329,7 +385,9 @@ func scanSession(r scanner) (Session, error) {
 	var caps []byte
 	var closing int
 	var closed sql.NullString
-	err := r.Scan(&s.SessionID, &agent, &s.Host, &s.Cwd, &s.NativeSessionID, &s.Generation, &health, &run, &outcome, &s.CurrentRunID, &caps, &contact, &closing, &closed)
+	var control, since string
+	err := r.Scan(&s.SessionID, &agent, &s.Host, &s.Cwd, &s.NativeSessionID, &s.Generation, &health, &run, &outcome, &s.CurrentRunID, &caps, &contact, &closing, &closed,
+		&control, &s.ControlNote, &s.ControlDetail, &since, &s.LaunchID, &s.CLIPID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return s, protocol.Errorf(protocol.ErrSessionNotFound, "session not found")
 	}
@@ -338,6 +396,10 @@ func scanSession(r scanner) (Session, error) {
 	}
 	s.AgentType, s.Health, s.Run, s.Outcome = protocol.AgentType(agent), protocol.Health(health), protocol.RunState(run), protocol.Outcome(outcome)
 	s.LastContactAt, s.Closing, s.Closed = parseTS(contact), closing != 0, closed.Valid
+	s.Control = protocol.Control(control)
+	if since != "" {
+		s.ControlSince = parseTS(since)
+	}
 	if len(caps) > 0 {
 		_ = json.Unmarshal(caps, &s.Capabilities)
 	}
@@ -383,10 +445,16 @@ func (t *Tx) SaveSession(s Session) error {
 	if s.Closed {
 		closed = ts(time.Now())
 	}
+	since := ""
+	if !s.ControlSince.IsZero() {
+		since = ts(s.ControlSince)
+	}
 	_, err := t.tx.Exec(`UPDATE sessions SET native_session_id=?, generation=?, health=?, run_state=?, outcome=?, current_run_id=?, capabilities=?,
-		last_contact_at=?, closing=?, closed_at=COALESCE(closed_at, ?) WHERE session_id=?`,
+		last_contact_at=?, closing=?, closed_at=COALESCE(closed_at, ?),
+		control=?, control_note=?, control_detail=?, control_since=?, launch_id=?, cli_pid=? WHERE session_id=?`,
 		s.NativeSessionID, s.Generation, string(s.Health), string(s.Run), string(s.Outcome), s.CurrentRunID, caps,
-		ts(s.LastContactAt), boolInt(s.Closing), closed, s.SessionID)
+		ts(s.LastContactAt), boolInt(s.Closing), closed,
+		string(s.Control), s.ControlNote, s.ControlDetail, since, s.LaunchID, s.CLIPID, s.SessionID)
 	return err
 }
 

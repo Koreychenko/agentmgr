@@ -16,7 +16,7 @@ func (s *Store) OverviewSessions(ctx context.Context, closedSince time.Time) ([]
 		CASE WHEN s.generation != 0 THEN s.last_contact_at ELSE '' END,
 		EXISTS(SELECT 1 FROM requests WHERE session_id=s.session_id AND status='open' AND kind='question'),
 		EXISTS(SELECT 1 FROM requests WHERE session_id=s.session_id AND status='open' AND kind='permission'),
-		COALESCE(e.type,''), COALESCE(e.observed_at,'')
+		COALESCE(e.type,''), COALESCE(e.observed_at,''), s.control, s.control_note
 		FROM sessions s
 		LEFT JOIN runs r ON r.run_id=s.current_run_id AND r.session_id=s.session_id
 		LEFT JOIN run_titles t ON t.run_id=r.run_id
@@ -36,7 +36,7 @@ func (s *Store) OverviewSessions(ctx context.Context, closedSince time.Time) ([]
 		var question, permission bool
 		var event protocol.EventType
 		if err := rows.Scan(&v.SessionID, &v.RunID, &v.Host, &v.AgentType, &v.Title, &v.Run, &v.Health,
-			&v.Closed, &contact, &question, &permission, &event, &observed); err != nil {
+			&v.Closed, &contact, &question, &permission, &event, &observed, &v.Control, &v.ControlNote); err != nil {
 			return nil, err
 		}
 		// The initial session timestamp is dispatch time, not worker contact.
