@@ -20,7 +20,8 @@ Hermes, может быть и управляющей сессией (`agentmgr 
 | Отмена (`interrupt_run`) | да | да | да |
 | Сбой провайдера → `run.failed` | да | да | да, с именем ошибки и HTTP-статусом |
 | Учёт токенов (`usage`) | **нет** (ACP-поток Cline их не содержит) | да, кумулятивно за сессию | да, по ходам (agentmgr суммирует) |
-| Восстановление (`resume_session_id`) | **нет** | **нет** | да, `session/resume` по `ses_…` OpenCode |
+| Восстановление (`resume_session_id`) | да, `session/load` по ID Cline (`…_cli`) | да, `session/load` по UUID; загруженная сессия сверяется с `_meta.hermes.sessionProvenance.acpSessionId` | да, `session/resume` по `ses_…` OpenCode |
+| Ручной перехват (README, «Manual takeover») | `cline --id <id>` | `hermes --resume <uuid>` | `opencode --standalone -s <ses_…>` |
 | `probe` | **нет** (в ACP нет ping) | **нет** | **нет** |
 
 Неподдерживаемые возможности объявлены в `capabilities` события `session.ready` (`unsupported`), `steer`

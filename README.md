@@ -128,10 +128,11 @@ public Funnel. You manage Serve independently; agentmgr does not set it up.
 ### Native window
 
 `agentmgr overview --ui` shows the same overview in an ordinary, movable
-desktop window: the connection state and a scrollable, read-only session
-list, with no controls. Close the window or press Ctrl-C to stop it. It opens
-no port: it follows the local manager directly, so you don't need a running
-web overview. `-config` selects the manager as for `serve`.
+desktop window: the connection state and a scrollable session list. Close
+the window or press Ctrl-C to stop it. It opens no port: it follows the local
+manager directly, so you don't need a running web overview. `-config` selects
+the manager as for `serve`. Following the local manager on Linux, the window
+also offers [manual takeover](#manual-takeover); with `-url` it is read-only.
 
 The window is optional and not in the default build. `make build` and
 `make build-remote` stay static and headless; their `--ui` prints how to get
@@ -171,6 +172,80 @@ browser or web view. What each system needs at runtime:
 MyGo writes a crash log, and remembers the window's size and position, under
 your configuration directory in `agentmgr-overview` (on macOS, logs go to
 `~/Library/Logs/agentmgr-overview`).
+
+### Manual takeover
+
+Take over an idle worker session in the agent's own interactive CLI, type
+in it yourself, then hand the same session back to its worker. The card
+keeps its agentmgr session ID throughout. Use the native window on the
+manager's Linux machine (`agentmgr-gui overview --ui`, without `-url`):
+
+1. **Take control** is offered when the session is idle: no running turn,
+   no open question or permission, worker responsive. A running turn is
+   never interrupted; take control after it ends.
+2. agentmgr stops the worker, waits until its host confirms the process
+   exited, and opens a system terminal titled `agentmgr <agent> …<id>`. In
+   it, a small launcher (`agentmgr handoff-run`) runs the agent's official
+   CLI on the worker's host, as the same user, in the same directory, with
+   the supervisor's `PATH`, `HOME`, `XDG_*` and profile variables, so it
+   uses the same session storage and profile. For a remote host the
+   terminal runs `ssh -t <target> <remote_binary> handoff-run …`.
+3. While the CLI runs, **Focus terminal** raises that window (X11 with
+   `wmctrl` or `xdotool`) instead of starting a second CLI.
+4. Exit the CLI normally. When the host confirms the exit, **Return
+   control** resumes the native session in a new worker. No prompt is sent
+   and nothing is replayed: the worker waits for the controller's next
+   `send_message` and sees your turns in its history.
+
+| Agent | CLI started in the terminal | Worker resume |
+| --- | --- | --- |
+| Claude Code | `claude --resume <uuid>` | `--resume`; ready on `initialize` and the session ID |
+| Codex | `codex resume <uuid> -c check_for_update_on_startup=false` | `thread/resume` |
+| OMP | `omp --resume <uuid>` | `--resume`, ID checked with `get_state` |
+| OpenCode | `opencode --standalone -s <ses_…>` | ACP `session/resume` |
+| Cline | `cline --id <id>` | ACP `session/load` |
+| Hermes Agent | `hermes --resume <uuid>` | ACP `session/load`, ID checked from its provenance |
+
+The binaries are the ones configured for workers (`claude_binary` etc.),
+resolved on the worker's host. OpenCode runs `--standalone` so that no
+shared background server keeps writing the session after the TUI exits.
+
+**Who owns the session.** The manager stores the state before each step,
+and nothing reaches the session while it is not with its worker:
+`send_message`, answers, permissions and interrupts return `busy`, and
+`start_session` refuses to resume its native ID. `get_session` shows
+`control` (`releasing`, `parked`, `launching`, `manual`, `returning`,
+`uncertain`) and the controller's journal gets `control.changed` events (not
+delivered as messages). The host supervisor follows the CLI process itself
+(PID and start time), not the terminal or the SSH connection. It admits one
+launcher per take, and refuses both a launch and a worker resume while
+another process of the user names the native session in its arguments
+(say, a `claude --resume <id>` started by hand). Events from the worker that
+was stopped are dropped.
+
+**Failures stay closed.** If the manager restarts, the host link drops, the
+supervisor restarts or a launch is not confirmed in time, the session becomes
+`uncertain` (**Check again** in the window) and nothing proceeds until the
+host confirms who owns it: a tracked CLI (the launcher re-attaches to a
+restarted supervisor), another process using the session, the worker, or
+nothing at all (for example after a reboot). If the terminal or its SSH
+connection closes, the launcher ends the CLI (`SIGHUP`, then `SIGTERM` and
+`SIGKILL`) so that its exit is confirmed rather than left running without a
+terminal. A parked session (no worker, no CLI) can also be closed.
+
+Terminals: kitty, konsole, gnome-terminal, xfce4-terminal, alacritty, xterm
+or `x-terminal-emulator`, in that order; set `AGENTMGR_TERMINAL` to one of
+these names to choose. The control endpoints (`/v1/handoff/take`, `return`,
+`check`) exist only on the manager's `0600` socket; the web overview, its
+stream and windows following `-url` cannot use them, and the overview shows
+only the takeover state as a fixed label. Update remote hosts
+(`agentmgr host add` again) before taking over their sessions; an older
+supervisor is reported as `supervisor_outdated`. `remote_config` in a host's
+configuration passes `-config` to its supervisor and launcher.
+
+Your first turn in a directory may ask the CLI's own questions (Claude Code
+and Codex ask whether you trust the folder); your answer is stored by the
+CLI as usual.
 
 ## Controller session
 
@@ -218,9 +293,9 @@ Stop the original process first. Call `start_session` on the same host, as the s
 }
 ```
 
-Use the full native UUID from the CLI or a previous worker's `native_session_id`, not an agentmgr `ses_…` ID. Claude and OMP use `--resume`. Codex uses `thread/resume` and a temporary `agentmgr_worker` MCP server to contact the controller. OpenCode takes its own session ID instead of a UUID: `ses_` followed by 26 letters and digits, such as `ses_d8be7f37fffequusAqKDCqizln` (`opencode session list`, or a worker's `native_session_id`); agentmgr's IDs (`ses_<uuid>`) are rejected. It is resumed with ACP `session/resume`, which fails for an unknown ID or a different `cwd`. Cline and Hermes do not accept `resume_session_id`. Omit it to start a new session.
+Use the full native UUID from the CLI or a previous worker's `native_session_id`, not an agentmgr `ses_…` ID. To move an agentmgr worker into a terminal and back under the same card, use [manual takeover](#manual-takeover) instead. Claude and OMP use `--resume`. Codex uses `thread/resume` and a temporary `agentmgr_worker` MCP server to contact the controller. OpenCode takes its own session ID instead of a UUID: `ses_` followed by 26 letters and digits, such as `ses_d8be7f37fffequusAqKDCqizln` (`opencode session list`, or a worker's `native_session_id`); agentmgr's IDs (`ses_<uuid>`) are rejected. It is resumed with ACP `session/resume`, which fails for an unknown ID or a different `cwd`. Cline (`1797330136026_hbSyZ_cli`) and Hermes (a UUID) are resumed with ACP `session/load`; Hermes' loaded session is checked against its provenance because its `session/resume` would create a new session for an unknown ID. Omit it to start a new session.
 
-Update the MCP server, manager and supervisor first. New `session_id` and `run_id` values confirm acceptance, **not successful recovery**. Wait for `session.ready` with the original UUID or a startup error. Prior agentmgr events are not replayed. The supervisor prevents duplicate use of UUIDs it knows about, but cannot detect a separate terminal. Before returning to the terminal, call `close_session` and wait for `session.exited`. To continue with an open worker, use `send_message`.
+Update the MCP server, manager and supervisor first. New `session_id` and `run_id` values confirm acceptance, **not successful recovery**. Wait for `session.ready` with the original UUID or a startup error. Prior agentmgr events are not replayed. The supervisor prevents duplicate use of IDs it knows about. For Claude, Codex, OMP, OpenCode, Cline and Hermes it also refuses a resume while another process of the user names the native ID in its arguments; a CLI opened through a picker (`claude --continue`) is not detected. Before returning to the terminal, call `close_session` and wait for `session.exited`. To continue with an open worker, use `send_message`.
 
 ### Session usage
 
