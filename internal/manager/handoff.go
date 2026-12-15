@@ -631,4 +631,3 @@ func (s *Service) RecordHandoffStartup(ctx context.Context) error {
 	}
 	return nil
 }
-

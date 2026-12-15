@@ -24,6 +24,7 @@
 package hermes
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 	"time"
@@ -42,6 +43,11 @@ func profile() acp.Profile {
 		FailureText:       isFailure,
 		AuthHint:          "configure a provider for the supervisor's user with `hermes model` (or `hermes setup`)",
 		Env:               withoutYOLO,
+		// Hermes' session/resume silently creates a new session for an
+		// unknown ID and session/load answers {} for one, so the loaded
+		// session is confirmed from its provenance.
+		Load:     true,
+		LoadedID: loadedID,
 	}
 }
 
@@ -64,6 +70,22 @@ func withoutYOLO(env []string) []string {
 }
 
 // Starter returns an adapter.Starter for the given hermes binary.
+// loadedID is the ACP session Hermes reports in session/load's
+// _meta.hermes.sessionProvenance.acpSessionId.
+func loadedID(result []byte) string {
+	var r struct {
+		Meta struct {
+			Hermes struct {
+				SessionProvenance struct {
+					ACPSessionID string `json:"acpSessionId"`
+				} `json:"sessionProvenance"`
+			} `json:"hermes"`
+		} `json:"_meta"`
+	}
+	_ = json.Unmarshal(result, &r)
+	return r.Meta.Hermes.SessionProvenance.ACPSessionID
+}
+
 func Starter(binary string) adapter.Starter {
 	return acp.Starter(binary, profile())
 }

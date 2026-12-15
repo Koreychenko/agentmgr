@@ -41,16 +41,16 @@ type Supervisor struct {
 	// interactive builds each agent's official interactive CLI command
 	// continuing a native session; agents without one cannot be taken over.
 	interactive map[protocol.AgentType]Interactive
-	journal []link.HostEvent
-	seq     int64
-	notify  chan struct{} // closed and replaced on every append
+	journal     []link.HostEvent
+	seq         int64
+	notify      chan struct{} // closed and replaced on every append
 }
 
 // New creates a supervisor. self is the agentmgr executable path.
 func New(cfg config.Config, starters map[protocol.AgentType]adapter.Starter, self string, log *slog.Logger) *Supervisor {
 	return &Supervisor{
 		interactive: map[protocol.AgentType]Interactive{},
-		cfg: cfg, starters: starters, self: self, log: log,
+		cfg:         cfg, starters: starters, self: self, log: log,
 		instance: uuid.NewString(),
 		workers:  map[string]*wstate{},
 		expect:   map[string]link.HandoffExpect{},
@@ -80,7 +80,7 @@ type wstate struct {
 	runID        string
 	run          protocol.RunState
 	closing      bool
-	handoff      bool // closing to hand the session to the interactive CLI
+	handoff      bool                   // closing to hand the session to the interactive CLI
 	pending      map[string]*pendingReq // question_id/permission_id -> request
 	lastProgress time.Time
 	toolsActive  int

@@ -151,6 +151,9 @@ func start(ctx context.Context, binary string, args []string, spec adapter.Start
 	w.mu.Unlock()
 	w.usage.SetModel(ts.Model)
 	w.em.Emit(adapter.Event{Kind: adapter.Ready, NativeSessionID: ts.Thread.ID})
+	if spec.Prompt == "" && spec.ResumeSessionID != "" {
+		return w, nil // returning after a manual takeover: wait for the next message
+	}
 	if err := w.Send(ctx, spec.Prompt, protocol.DeliverQueue); err != nil {
 		return fail("turn/start", err)
 	}

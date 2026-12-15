@@ -22,6 +22,12 @@ function contact(time, now) {
   return `Last contact ${dateTime.format(new Date(time))}`;
 }
 
+const controls = {
+  releasing: ['Releasing worker', 'warn'], parked: ['Taken over · no process', 'warn'],
+  launching: ['Opening terminal', 'warn'], manual: ['Manual control', 'warn'],
+  returning: ['Returning to worker', 'warn'], uncertain: ['Ownership uncertain', 'bad'],
+};
+
 function sessionCard(s, now) {
   const card = el('article');
   const row = el('div', '', 'row');
@@ -48,6 +54,8 @@ function sessionCard(s, now) {
   for (const kind of ['input', 'permission']) {
     if (s.attention.includes(kind) && s.run !== `waiting_${kind}`) badge(`Needs ${kind}`, 'warn');
   }
+  // Manual takeover state; this page only shows it (control is in the local panel).
+  if (s.control && !s.closed) badge(...(controls[s.control] || [s.control, 'warn']));
   card.append(states, el('p', contact(s.last_contact_at, now), 'contact'));
   const m = s.milestone;
   if (m && m.run_id && m.run_id === s.run_id) {

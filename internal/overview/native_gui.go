@@ -13,24 +13,45 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// RunNative opens the read-only panel, an ordinary window drawn by MyGo's
-// native UI, and returns when it closes or ctx ends. It must be called from
-// the main goroutine. The panel reads the same sanitized snapshots and
-// status as the web page, from an in-process hub: no listener is opened and
-// the window has no controls.
+// RunNative opens the panel, an ordinary window drawn by MyGo's native UI,
+// and returns when it closes or ctx ends. It must be called from the main
+// goroutine. The panel reads the same sanitized snapshots and status as the
+// web page, from an in-process hub: no listener is opened. When src is the
+// local manager (it implements Control), cards get manual-takeover buttons;
+// following a web overview (-url) the window stays read-only.
 func RunNative(ctx context.Context, src Source) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	hub := NewHub()
 	go hub.Run(ctx, src)
+	ctl, _ := src.(Control)
 
 	// Crash logs and window state go under the user config dir in this name.
 	mygo.App.SetName("agentmgr-overview")
 	mygo.App.WhenReady(func() {
 		model := ui.NewSignalFunc(BuildPanel(nil, Status{}, false, time.Now()), nil)
-		win := mygo.NewWindow(mygo.WindowOptions{
+		notes := ui.NewSignalFunc(map[string]string{}, nil)
+		var win *mygo.Window
+		act := func(kind, id string) {
+			if ctl == nil {
+				return
+			}
+			setNote := func(text string) {
+				win.Update(func() {
+					m := map[string]string{}
+					for k, v := range notes.Get() {
+						m[k] = v
+					}
+					m[id] = text
+					notes.Set(m)
+				})
+			}
+			setNote("Working…")
+			go func() { setNote(RunAction(ctx, ctl, kind, id)) }()
+		}
+		win = mygo.NewWindow(mygo.WindowOptions{
 			Title: "agentmgr · Sessions", Width: 380, Height: 900, StateKey: "sessions",
-			Content: ui.View(func() { panelView(model) }),
+			Content: ui.View(func() { panelView(model, notes, ctl != nil, act) }),
 		})
 		go feedPanel(ctx, hub, func(v PanelView) { win.Update(func() { model.Set(v) }) })
 	})
@@ -79,20 +100,28 @@ var (
 // panelView is the whole window: a header with the connection state, then a
 // scroll view whose content is remade on each change. The scroll view itself
 // lasts, so the scroll position survives updates.
-func panelView(model *ui.Signal[PanelView]) {
+func panelView(model *ui.Signal[PanelView], notes *ui.Signal[map[string]string], control bool, act func(kind, id string)) {
 	ui.Column().Style(s.Grow(1), s.Padding(12), s.Gap(8)).Children(func() {
-		ui.Dynamic(func() { panelHeader(model.Get()) })
+		ui.Dynamic(func() { panelHeader(model.Get(), control) })
 		ui.ScrollView().Style(s.Grow(1), s.Gap(8)).Children(func() {
-			ui.Dynamic(func() { panelList(model.Get()) })
+			ui.Dynamic(func() { panelList(model.Get(), notes.Get(), control, act) })
 		})
-		ui.Text("Read only. Includes sessions closed in the last 24 hours.").Style(small)
+		if control {
+			ui.Text("Take control opens the agent's own CLI in a terminal on the worker's host. Includes sessions closed in the last 24 hours.").Style(small)
+		} else {
+			ui.Text("Read only. Includes sessions closed in the last 24 hours.").Style(small)
+		}
 	})
 }
 
-func panelHeader(v PanelView) {
+func panelHeader(v PanelView, control bool) {
 	ui.Row().Style(s.Gap(8)).Children(func() {
 		ui.Column().Style(s.Grow(1)).Children(func() {
-			ui.Text("agentmgr · read only").Style(s.FontSize(11), s.FontWeight(s.Bold), s.TextColor(s.Hex("#2f8f6f")))
+			label := "agentmgr · read only"
+			if control {
+				label = "agentmgr · local control"
+			}
+			ui.Text(label).Style(s.FontSize(11), s.FontWeight(s.Bold), s.TextColor(s.Hex("#2f8f6f")))
 			ui.Text("Sessions").Style(s.FontSize(20), s.FontWeight(s.Bold))
 		})
 		ui.Column().Style(s.Gap(2)).Children(func() {
@@ -110,7 +139,7 @@ func panelHeader(v PanelView) {
 	}
 }
 
-func panelList(v PanelView) {
+func panelList(v PanelView, notes map[string]string, control bool, act func(kind, id string)) {
 	ui.Column().Style(s.Gap(8), s.When(v.Stale, s.Opacity(0.55))).Children(func() {
 		switch {
 		case v.Empty:
@@ -124,13 +153,13 @@ func panelList(v PanelView) {
 				title.Style(s.TextColor(s.Palette.Danger))
 			}
 			for _, c := range g.Cards {
-				panelCardView(c)
+				panelCardView(c, notes[c.Key], control, act)
 			}
 		}
 	})
 }
 
-func panelCardView(c PanelCard) {
+func panelCardView(c PanelCard, note string, control bool, act func(kind, id string)) {
 	style := cardBase
 	if c.Attention {
 		style = cardAlert
@@ -150,6 +179,22 @@ func panelCardView(c PanelCard) {
 		if c.Milestone != "" {
 			ui.Text("✓ " + c.Milestone).Style(s.FontSize(12))
 			ui.Text(c.Source).Style(small)
+		}
+		if !control {
+			return
+		}
+		if len(c.Actions) > 0 {
+			ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
+				for _, a := range c.Actions {
+					ui.Button(a.Label).Disabled(!a.Enabled).OnClick(func() { act(a.Kind, c.Key) })
+				}
+			})
+		}
+		if c.Hint != "" {
+			ui.Text(c.Hint).Style(small)
+		}
+		if note != "" {
+			ui.Text(note).Style(s.FontSize(12), s.Padding(6), s.Radius(6), tones["warn"])
 		}
 	})
 }

@@ -28,6 +28,7 @@ func profile() acp.Profile {
 		Name:           "cline",
 		Args:           []string{"--acp"},
 		SilentFailures: true,
+		Load:           true, // Cline has no session/resume; unknown IDs fail with -32002
 		AuthHint:       "authenticate the supervisor's user with `cline auth`, or set CLINE_API_KEY (and CLINE_PROVIDER) in its environment",
 	}
 }

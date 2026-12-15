@@ -182,6 +182,7 @@ func startWorker(ctx context.Context, binary string, prof Profile, spec adapter.
 	var ini struct {
 		ProtocolVersion   int `json:"protocolVersion"`
 		AgentCapabilities struct {
+			LoadSession         bool `json:"loadSession"`
 			SessionCapabilities struct {
 				Resume json.RawMessage `json:"resume"`
 			} `json:"sessionCapabilities"`
@@ -198,7 +199,17 @@ func startWorker(ctx context.Context, binary string, prof Profile, spec adapter.
 	w.steering = prof.Steering && ini.Meta.Steering.Supported
 
 	method, params := "session/new", map[string]any{"cwd": spec.Cwd, "mcpServers": w.mcpServers(spec)}
-	if spec.ResumeSessionID != "" {
+	if spec.ResumeSessionID != "" && prof.Load {
+		// The exact native session. session/load replays its history as
+		// session/update notifications before answering; they name the
+		// session before w.sessionID is set, so none of them is taken as
+		// output of a turn.
+		if !ini.AgentCapabilities.LoadSession {
+			return fail("load", fmt.Errorf("the agent does not offer session/load"))
+		}
+		method = "session/load"
+		params["sessionId"] = spec.ResumeSessionID
+	} else if spec.ResumeSessionID != "" {
 		// The exact native session, never a list or a picker; session/resume
 		// reattaches it without replaying the history to the client.
 		if !prof.Resume {
@@ -228,7 +239,12 @@ func startWorker(ctx context.Context, binary string, prof Profile, spec adapter.
 		return fail(method, fmt.Errorf("unexpected response %s", res))
 	}
 	if spec.ResumeSessionID != "" {
-		sn.SessionID = spec.ResumeSessionID // session/resume answers without an id
+		if prof.LoadedID != nil {
+			if got := prof.LoadedID(res); got != spec.ResumeSessionID {
+				return fail(method, fmt.Errorf("the agent did not load session %s (it reported %q)", spec.ResumeSessionID, got))
+			}
+		}
+		sn.SessionID = spec.ResumeSessionID // session/resume and session/load answer without an id
 	}
 	if sn.SessionID == "" {
 		return fail(method, fmt.Errorf("no sessionId in %s", res))
@@ -250,6 +266,9 @@ func startWorker(ctx context.Context, binary string, prof Profile, spec adapter.
 		}
 	}
 	w.em.Emit(adapter.Event{Kind: adapter.Ready, NativeSessionID: sn.SessionID})
+	if spec.Prompt == "" && spec.ResumeSessionID != "" {
+		return w, nil // returning after a manual takeover: wait for the next message
+	}
 	if err := w.Send(ctx, spec.Prompt, protocol.DeliverQueue); err != nil {
 		return fail("session/prompt", err)
 	}

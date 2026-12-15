@@ -38,6 +38,17 @@ type PanelCard struct {
 	Milestone string // the latest recorded milestone of the current turn
 	Source    string // who recorded it, and when
 	Attention bool
+	// Actions are the manual-takeover controls; the panel shows them only
+	// when it follows the local manager (never for a remote viewer).
+	Actions []PanelAction
+	Hint    string // why taking control is not possible right now
+}
+
+// PanelAction is one manual-takeover button.
+type PanelAction struct {
+	Kind    string // take, return or check
+	Label   string
+	Enabled bool
 }
 
 type PanelBadge struct {
@@ -128,6 +139,7 @@ func panelCard(s protocol.OverviewSession, now time.Time) PanelCard {
 	}
 	id := []rune(s.SessionID)
 	c.ID = "…" + string(id[max(0, len(id)-8):])
+	c.Actions, c.Hint = panelActions(s)
 	if m := s.Milestone; m != nil && m.RunID != "" && m.RunID == s.RunID {
 		c.Milestone = m.Text
 		c.Source = m.Source + " · " + m.At.Local().Format("02 Jan 15:04")
@@ -147,6 +159,59 @@ func contactText(at *time.Time, now time.Time) string {
 	default:
 		return "Last contact " + at.Local().Format("02 Jan 15:04")
 	}
+}
+
+// controlBadges mirrors controls in overview.js.
+var controlBadges = map[protocol.Control]PanelBadge{
+	protocol.ControlReleasing: {"Releasing worker", "warn"}, protocol.ControlParked: {"Taken over · no process", "warn"},
+	protocol.ControlLaunching: {"Opening terminal", "warn"}, protocol.ControlManual: {"Manual control", "warn"},
+	protocol.ControlReturning: {"Returning to worker", "warn"}, protocol.ControlUncertain: {"Ownership uncertain", "bad"},
+}
+
+// panelActions decides the takeover buttons from the sanitized overview.
+// The manager re-checks every condition; these only avoid useless clicks.
+func panelActions(s protocol.OverviewSession) ([]PanelAction, string) {
+	if s.Closed {
+		return nil, ""
+	}
+	take := func(label string, on bool) PanelAction { return PanelAction{"take", label, on} }
+	ret := func(on bool) PanelAction { return PanelAction{"return", "Return control", on} }
+	switch s.Control {
+	case protocol.ControlWorker:
+	case protocol.ControlReleasing:
+		return nil, "Waiting for the worker to exit…"
+	case protocol.ControlLaunching:
+		return []PanelAction{take("Open terminal", true)}, "Waiting for the CLI to start in the terminal…"
+	case protocol.ControlManual:
+		return []PanelAction{take("Focus terminal", true), ret(false)}, "Exit the CLI in the terminal to return control."
+	case protocol.ControlParked:
+		return []PanelAction{take("Open terminal", true), ret(true)}, ""
+	case protocol.ControlReturning:
+		return nil, "Resuming the worker…"
+	case protocol.ControlUncertain:
+		return []PanelAction{{"check", "Check again", true}}, "Ownership is not confirmed; nothing is sent to this session until it is."
+	default:
+		return nil, ""
+	}
+	has := func(kind string) bool {
+		for _, a := range s.Attention {
+			if a == kind {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case s.Stale || s.Health == protocol.HealthUnreachable || s.Health == protocol.HealthStarting:
+		return nil, ""
+	case has("input") || has("permission"):
+		return []PanelAction{take("Take control", false)}, "Resolve the open request first."
+	case s.Run == protocol.RunRunning || s.Run == protocol.RunStalled || s.Run == protocol.RunWaitingInput || s.Run == protocol.RunWaitingPermission:
+		return []PanelAction{take("Take control", false)}, "Available when this turn ends; it is never interrupted."
+	case s.Health != protocol.HealthResponsive:
+		return nil, ""
+	}
+	return []PanelAction{take("Take control", true)}, ""
 }
 
 // panelBadges mirrors sessionCard in overview.js.
@@ -210,6 +275,13 @@ func panelBadges(s protocol.OverviewSession) []PanelBadge {
 		if has(kind) && string(s.Run) != "waiting_"+kind {
 			badge("Needs "+kind, "warn")
 		}
+	}
+	if s.Control != "" && !s.Closed {
+		b, ok := controlBadges[s.Control]
+		if !ok {
+			b = PanelBadge{string(s.Control), "warn"}
+		}
+		out = append(out, b)
 	}
 	return out
 }

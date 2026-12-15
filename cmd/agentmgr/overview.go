@@ -62,3 +62,5 @@ func overviewCmd(ctx context.Context, fs *flag.FlagSet, cfgPath *string, args []
 	}
 	return serveOverview(ctx, *port, *serveHost, client)
 }
+
+var _ overview.Control = (*manager.Client)(nil) // the local panel gets takeover controls

@@ -113,6 +113,9 @@ func start(ctx context.Context, binary string, spec adapter.StartSpec) (*worker,
 	}
 	w.usage.SetModel(state.Model.ID)
 	w.em.Emit(adapter.Event{Kind: adapter.Ready, NativeSessionID: state.SessionID})
+	if spec.Prompt == "" && spec.ResumeSessionID != "" {
+		return w, nil // returning after a manual takeover: wait for the next message
+	}
 	if err := w.Send(ctx, spec.Prompt, protocol.DeliverQueue); err != nil {
 		w.Kill(syscall.SIGKILL)
 		return nil, err

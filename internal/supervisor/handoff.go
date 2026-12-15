@@ -362,4 +362,3 @@ func ancestors(pid int) map[int]bool {
 	}
 	return out
 }
-

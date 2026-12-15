@@ -48,6 +48,14 @@ type Profile struct {
 	// Resume allows StartSpec.ResumeSessionID through session/resume, when the
 	// agent offers sessionCapabilities.resume.
 	Resume bool
+	// Load resumes StartSpec.ResumeSessionID through session/load instead
+	// (agentCapabilities.loadSession), for agents without session/resume or
+	// whose session/resume creates a new session for an unknown ID.
+	Load bool
+	// LoadedID extracts the session the agent actually loaded from the
+	// session/load (or session/resume) result; a different or empty ID
+	// fails the start. nil: the agent errors on unknown IDs by itself.
+	LoadedID func(result []byte) string
 	// DenialEndsTurn means the agent ends the turn with stopReason cancelled
 	// when a permission is denied (OpenCode); such a turn completes instead of
 	// being reported as interrupted.

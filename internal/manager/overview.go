@@ -47,6 +47,9 @@ func (s *Service) Overview(ctx context.Context) (protocol.Overview, error) {
 		case protocol.RunFailed, protocol.RunStalled:
 			v.Attention = append(v.Attention, string(v.Run))
 		}
+		if !v.Closed && v.Control == protocol.ControlUncertain {
+			v.Attention = append(v.Attention, "control")
+		}
 	}
 	return protocol.Overview{SnapshotAt: now, Sessions: list}, nil
 }

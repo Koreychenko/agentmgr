@@ -308,6 +308,9 @@ type StartSessionRequest struct {
 // agentmgr's session IDs (ses_<uuid>), which never match it.
 var openCodeSessionID = regexp.MustCompile(`^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$`)
 
+// clineSessionID is Cline's session ID: milliseconds, a random part and "_cli".
+var clineSessionID = regexp.MustCompile(`^[0-9]{10,16}_[0-9A-Za-z]{1,32}_cli$`)
+
 // ValidateResume restricts the native selector to one exact ID, never a path,
 // prefix, picker or a CLI option.
 func ValidateResume(agent AgentType, id string) error {
@@ -316,6 +319,12 @@ func ValidateResume(agent AgentType, id string) error {
 	}
 	switch agent {
 	case AgentClaude, AgentOMP, AgentCodex:
+	case AgentCline:
+		if !clineSessionID.MatchString(id) {
+			return Errorf(ErrInvalidArgument, "resume_session_id must be a full Cline session ID (e.g. 1797330136026_hbSyZ_cli)")
+		}
+		return nil
+	case AgentHermes:
 	case AgentOpenCode:
 		if !openCodeSessionID.MatchString(id) {
 			return Errorf(ErrInvalidArgument, "resume_session_id must be a full OpenCode session ID (ses_ followed by 26 letters and digits), not an agentmgr session_id")
