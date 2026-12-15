@@ -41,7 +41,7 @@ function sessionCard(s, now) {
   if (lost || s.stale) badge('Stale', 'warn');
   if (lost || (s.stale && !terminal)) badge(`Last turn state: ${turns[s.run]}`);
   else if (!s.closed || terminal) {
-    const tone = s.run === 'failed' ? 'bad' : s.run === 'running' ? 'good' : s.attention.length ? 'warn' : '';
+    const tone = s.run === 'failed' ? 'bad' : s.run === 'running' ? 'good' : !s.closed && s.attention.length ? 'warn' : '';
     badge(turns[s.run], tone);
   }
   // More than one request can remain open even if the run state changes.
@@ -61,7 +61,7 @@ function sessionCard(s, now) {
 function render(sessions, now) {
   const attention = [], active = [], quiet = [], idle = [];
   for (const s of sessions) {
-    if (s.attention.length) attention.push(s);
+    if (!s.closed && s.attention.length) attention.push(s);
     else if (!s.closed && s.run === 'running') (s.stale ? quiet : active).push(s);
     else idle.push(s);
   }

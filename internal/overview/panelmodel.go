@@ -93,7 +93,7 @@ func BuildPanel(snap *protocol.Overview, st Status, failed bool, now time.Time) 
 	for _, s := range snap.Sessions {
 		c := panelCard(s, now)
 		switch {
-		case len(s.Attention) > 0:
+		case c.Attention:
 			attention = append(attention, c)
 		case !s.Closed && s.Run == protocol.RunRunning && s.Stale:
 			quiet = append(quiet, c)
@@ -122,7 +122,7 @@ func BuildPanel(snap *protocol.Overview, st Status, failed bool, now time.Time) 
 
 func panelCard(s protocol.OverviewSession, now time.Time) PanelCard {
 	c := PanelCard{Key: s.SessionID, Title: s.Title, Meta: orRaw(adapterNames, s.AgentType) + " · " + s.Host,
-		Contact: contactText(s.LastContactAt, now), Attention: len(s.Attention) > 0, Badges: panelBadges(s)}
+		Contact: contactText(s.LastContactAt, now), Attention: !s.Closed && len(s.Attention) > 0, Badges: panelBadges(s)}
 	if c.Title == "" {
 		c.Title = "Untitled turn"
 	}
@@ -200,7 +200,7 @@ func panelBadges(s protocol.OverviewSession) []PanelBadge {
 			tone = "bad"
 		case s.Run == protocol.RunRunning:
 			tone = "good"
-		case len(s.Attention) > 0:
+		case !s.Closed && len(s.Attention) > 0:
 			tone = "warn"
 		}
 		badge(turn, tone)

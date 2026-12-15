@@ -23,6 +23,8 @@ func TestBuildPanel(t *testing.T) {
 			Run: protocol.RunRunning, Health: protocol.HealthResponsive, LastContactAt: &old, Stale: true, Attention: []string{}},
 		{SessionID: "ses_dddddddddddd", RunID: "r4", Host: "local", AgentType: protocol.AgentOMP,
 			Run: protocol.RunCompleted, Health: protocol.HealthExited, Closed: true, Attention: []string{}},
+		{SessionID: "ses_eeeeeeeeeeee", RunID: "r5", Host: "local", AgentType: protocol.AgentClaude,
+			Run: protocol.RunCompleted, Health: protocol.HealthCrashed, Closed: true, Attention: []string{"crashed"}},
 	}}
 	v := BuildPanel(snap, Status{Connected: true, Live: true, ConfirmedAt: &confirmed}, false, now)
 	if v.State != "Live" || v.Stale || v.Notice != "" || !strings.HasPrefix(v.AsOf, "As of ") {
@@ -54,7 +56,10 @@ func TestBuildPanel(t *testing.T) {
 	if done := v.Groups[3].Cards[0]; badgeTexts(done.Badges) != "Closed|Turn complete" || done.Contact != "No worker contact recorded" {
 		t.Fatalf("closed card: %+v", done)
 	}
-	if v.Counts != "1 needs attention · 1 active · 1 no recent contact · 1 idle & finished" {
+	if crashed := v.Groups[3].Cards[1]; crashed.Attention || badgeTexts(crashed.Badges) != "Crashed|Turn complete" {
+		t.Fatalf("closed crash should stay visible without demanding attention: %+v", crashed)
+	}
+	if v.Counts != "1 needs attention · 1 active · 1 no recent contact · 2 idle & finished" {
 		t.Fatalf("counts: %s", v.Counts)
 	}
 
