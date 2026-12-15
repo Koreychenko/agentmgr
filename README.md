@@ -231,7 +231,14 @@ restarted supervisor), another process using the session, the worker, or
 nothing at all (for example after a reboot). If the terminal or its SSH
 connection closes, the launcher ends the CLI (`SIGHUP`, then `SIGTERM` and
 `SIGKILL`) so that its exit is confirmed rather than left running without a
-terminal. A parked session (no worker, no CLI) can also be closed.
+terminal. A launch authorization expires on the host if no terminal uses it
+within three minutes, and one whose request failed is withdrawn before the
+session parks. A returning worker takes over only once it is ready with the
+same native session; a failed resume parks the session instead of closing it.
+Manual sessions are checked against the host every few seconds, so a lost
+exit report does not leave them stuck. A parked session (no worker, no CLI)
+can also be closed, as can an uncertain one whose host was removed from the
+configuration.
 
 Terminals: kitty, konsole, gnome-terminal, xfce4-terminal, alacritty, xterm
 or `x-terminal-emulator`, in that order; set `AGENTMGR_TERMINAL` to one of

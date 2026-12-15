@@ -40,6 +40,7 @@ const (
 	OpRelease       = "handoff_release" // stop an idle worker for a handoff
 	OpHandoffExpect = "handoff_expect"  // authorize one terminal launch
 	OpHandoffStatus = "handoff_status"  // what owns a native session on this host
+	OpHandoffRevoke = "handoff_revoke"  // withdraw an unused launch authorization
 	// Session handoff (launcher → supervisor).
 	OpHandoffRegister = "handoff_register"
 	OpHandoffUpdate   = "handoff_update"
@@ -69,6 +70,15 @@ type HandoffExpect struct {
 	AgentType protocol.AgentType `json:"agent_type"`
 	NativeID  string             `json:"native_id"`
 	Cwd       string             `json:"cwd"`
+	// TTLMillis bounds how long the authorization waits for its launcher.
+	TTLMillis int64 `json:"ttl_ms,omitempty"`
+}
+
+// HandoffRevoke withdraws launch LaunchID if no launcher registered for it.
+// It fails with busy when one already did.
+type HandoffRevoke struct {
+	SessionID string `json:"session_id"`
+	LaunchID  string `json:"launch_id"`
 }
 
 // HandoffQuery asks what owns a native session on the host.
@@ -83,6 +93,8 @@ type HandoffStatus struct {
 	Worker        bool   `json:"worker"`
 	WorkerGen     int64  `json:"worker_gen,omitempty"`
 	WorkerClosing bool   `json:"worker_closing,omitempty"`
+	WorkerReady   bool   `json:"worker_ready,omitempty"`
+	WorkerNative  string `json:"worker_native,omitempty"` // native session the ready worker reported
 	// LaunchID and CLIPID describe a launcher the supervisor tracks.
 	LaunchID string `json:"launch_id,omitempty"`
 	CLIPID   int    `json:"cli_pid,omitempty"`

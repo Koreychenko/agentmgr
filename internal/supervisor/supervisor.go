@@ -34,7 +34,7 @@ type Supervisor struct {
 	workers map[string]*wstate
 	// Handoff: authorized terminal launches and tracked interactive CLIs,
 	// by agentmgr session id (see handoff.go).
-	expect map[string]link.HandoffExpect
+	expect map[string]expectation
 	manual map[string]*manualCLI
 	// procs lists other processes using a native session (tests replace it).
 	procs func(nativeID string) []int
@@ -53,7 +53,7 @@ func New(cfg config.Config, starters map[protocol.AgentType]adapter.Starter, sel
 		cfg:         cfg, starters: starters, self: self, log: log,
 		instance: uuid.NewString(),
 		workers:  map[string]*wstate{},
-		expect:   map[string]link.HandoffExpect{},
+		expect:   map[string]expectation{},
 		manual:   map[string]*manualCLI{},
 		procs:    scanProcs,
 		notify:   make(chan struct{}),
@@ -233,6 +233,12 @@ func (s *Supervisor) Handle(ctx context.Context, op string, body json.RawMessage
 			return nil, err
 		}
 		return s.handoffStatus(in), nil
+	case link.OpHandoffRevoke:
+		var in link.HandoffRevoke
+		if err := json.Unmarshal(body, &in); err != nil {
+			return nil, err
+		}
+		return nil, s.handoffRevoke(in)
 	case link.OpHandoffRegister:
 		var in link.HandoffRegister
 		if err := json.Unmarshal(body, &in); err != nil {

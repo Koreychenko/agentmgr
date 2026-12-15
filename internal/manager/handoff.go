@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/koreychenko/agentmgr/internal/link"
@@ -59,12 +58,22 @@ type launchHost interface {
 	LaunchCommand(args []string) ([]string, error)
 }
 
+// sessionLock is the lock of one session: a one-slot channel, so that
+// waiting for it can end with the caller's context.
+func (s *Service) sessionLock(id string) chan struct{} {
+	v, _ := s.sessionLocks.LoadOrStore(id, make(chan struct{}, 1))
+	return v.(chan struct{})
+}
+
 // lockSession serializes dispatch and handoff transitions of one session.
-func (s *Service) lockSession(id string) func() {
-	v, _ := s.sessionLocks.LoadOrStore(id, &sync.Mutex{})
-	m := v.(*sync.Mutex)
-	m.Lock()
-	return m.Unlock
+func (s *Service) lockSession(ctx context.Context, id string) (func(), error) {
+	l := s.sessionLock(id)
+	select {
+	case l <- struct{}{}:
+		return func() { <-l }, nil
+	case <-ctx.Done():
+		return nil, protocol.Errorf(protocol.ErrBusy, "session is busy with a control transition: %v", ctx.Err())
+	}
 }
 
 func manualErr(c protocol.Control) error {
@@ -167,7 +176,10 @@ func (s *Service) takeable(ctx context.Context, ses store.Session) error {
 // the CLI already runs it returns no command, and the caller focuses the
 // terminal titled Title instead of opening a second one.
 func (s *Service) TakeControl(ctx context.Context, req protocol.HandoffRequest) (protocol.HandoffResponse, error) {
-	unlock := s.lockSession(req.SessionID)
+	unlock, err := s.lockSession(ctx, req.SessionID)
+	if err != nil {
+		return protocol.HandoffResponse{}, err
+	}
 	defer unlock()
 	ses, err := s.st.GetSession(ctx, req.SessionID)
 	if err != nil {
@@ -255,11 +267,21 @@ func (s *Service) launch(ctx context.Context, h HostLink, ses store.Session) (pr
 	argv, err := s.launchArgv(h, ses)
 	if err == nil {
 		err = h.Call(ctx, link.OpHandoffExpect, link.HandoffExpect{SessionID: ses.SessionID, LaunchID: ses.LaunchID,
-			AgentType: ses.AgentType, NativeID: ses.NativeSessionID, Cwd: ses.Cwd}, nil)
+			AgentType: ses.AgentType, NativeID: ses.NativeSessionID, Cwd: ses.Cwd,
+			TTLMillis: s.handoffTiming.launchLimit.Milliseconds()}, nil)
+		if err != nil {
+			// The authorization may have reached the host: withdraw it, or
+			// leave the session uncertain until the host confirms it expired.
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			rerr := h.Call(rctx, link.OpHandoffRevoke, link.HandoffRevoke{SessionID: ses.SessionID, LaunchID: ses.LaunchID}, nil)
+			cancel()
+			if rerr != nil {
+				ses, _ = s.setControl(context.WithoutCancel(ctx), ses.SessionID, protocol.ControlUncertain, noteLaunchRejected, err.Error())
+				return s.response(ses), err
+			}
+		}
 	}
 	if err != nil {
-		// No launcher holds this launch yet; an authorization that did reach
-		// the host expires there unused.
 		ses, _ = s.setControl(context.WithoutCancel(ctx), ses.SessionID, protocol.ControlParked, noteLaunchRejected, err.Error())
 		return s.response(ses), err
 	}
@@ -272,7 +294,10 @@ func (s *Service) launch(ctx context.Context, h HostLink, ses store.Session) (pr
 // agentmgr session ID, after the host confirmed the CLI exited. No prompt
 // is sent: the worker waits for the controller's next message.
 func (s *Service) ReturnControl(ctx context.Context, req protocol.HandoffRequest) (protocol.HandoffResponse, error) {
-	unlock := s.lockSession(req.SessionID)
+	unlock, err := s.lockSession(ctx, req.SessionID)
+	if err != nil {
+		return protocol.HandoffResponse{}, err
+	}
 	defer unlock()
 	ses, err := s.st.GetSession(ctx, req.SessionID)
 	if err != nil {
@@ -329,7 +354,10 @@ func (s *Service) ReturnControl(ctx context.Context, req protocol.HandoffRequest
 
 // CheckControl reconciles a session's control with its host now.
 func (s *Service) CheckControl(ctx context.Context, req protocol.HandoffRequest) (protocol.HandoffResponse, error) {
-	unlock := s.lockSession(req.SessionID)
+	unlock, err := s.lockSession(ctx, req.SessionID)
+	if err != nil {
+		return protocol.HandoffResponse{}, err
+	}
 	defer unlock()
 	ses, err := s.st.GetSession(ctx, req.SessionID)
 	if err != nil {
@@ -364,73 +392,112 @@ func (s *Service) waitControl(ctx context.Context, id string, from protocol.Cont
 }
 
 // reconcileLocked decides a session's control from facts on its host:
-// the tracked launcher and CLI, other processes naming the native session,
-// and the worker. Anything it cannot confirm leaves the session uncertain.
-// The session lock must be held.
+// the tracked launcher and CLI, an authorized launch, other processes
+// naming the native session, and the worker. Anything it cannot confirm
+// leaves the session uncertain. Host events are applied without the
+// session lock, so a decision is stored only if the session did not change
+// while the host was asked; otherwise it asks again. The session lock must
+// be held.
 func (s *Service) reconcileLocked(ctx context.Context, ses store.Session) (store.Session, error) {
-	h, err := s.host(ses.Host)
-	if err != nil {
-		return s.setControl(ctx, ses.SessionID, protocol.ControlUncertain, noteHostUnknown, err.Error())
-	}
-	st, err := s.handoffStatus(ctx, h, ses)
-	if err != nil {
-		note := noteHostUnknown
-		if protocol.CodeOf(err) == protocol.ErrInvalidArgument {
-			note = noteOutdated
+	for attempt := 0; ; attempt++ {
+		cur, err := s.st.GetSession(ctx, ses.SessionID)
+		if err != nil || cur.Control == protocol.ControlWorker || cur.Closed {
+			return cur, err
 		}
-		if ses.Control == protocol.ControlParked {
-			return ses, err // nothing runs; stay parked
+		h, err := s.host(cur.Host)
+		if err != nil {
+			return s.setControl(ctx, cur.SessionID, protocol.ControlUncertain, noteHostUnknown, err.Error())
 		}
-		return s.setControl(ctx, ses.SessionID, protocol.ControlUncertain, note, err.Error())
-	}
-	return s.transition(ctx, ses.SessionID, func(x *store.Session) bool {
-		if x.Control == protocol.ControlWorker || x.Closed {
-			return false
-		}
-		age := time.Since(x.ControlSince)
-		before := *x
-		switch {
-		case st.LaunchID != "" && st.LaunchID == x.LaunchID && st.CLIPID > 0:
-			x.SetControl(protocol.ControlManual, noteCLIRunning, "")
-			x.CLIPID = st.CLIPID
-		case st.LaunchID != "" && st.LaunchID == x.LaunchID:
-			x.SetControl(protocol.ControlLaunching, "", "") // registered, CLI starting
-		case st.LaunchID != "":
-			x.SetControl(protocol.ControlUncertain, noteOtherLaunch, "the host tracks another launch ("+st.LaunchID+")")
-		case len(st.Procs) > 0:
-			x.SetControl(protocol.ControlUncertain, noteProcRunning, fmt.Sprintf("processes still use this native session on %s: pids %v", x.Host, st.Procs))
-		case st.Worker && st.WorkerGen == x.Generation && st.WorkerClosing:
-			x.SetControl(protocol.ControlReleasing, "", "")
-		case st.Worker && st.WorkerGen == x.Generation:
-			if x.Control == protocol.ControlReturning && age < s.handoffTiming.returnWait {
-				return false // ready is on its way
+		st, err := s.handoffStatus(ctx, h, cur)
+		if err != nil {
+			note := noteHostUnknown
+			if protocol.CodeOf(err) == protocol.ErrInvalidArgument {
+				note = noteOutdated
 			}
-			x.SetControl(protocol.ControlWorker, "", "")
-			x.Health = protocol.HealthResponsive
-		case st.Worker:
-			x.SetControl(protocol.ControlUncertain, noteUnexpected, "a worker of another generation runs for this session")
-		case st.Expected != "" && st.Expected == x.LaunchID && x.Control == protocol.ControlLaunching && age < s.handoffTiming.launchLimit:
-			return false // the terminal is still opening
-		default:
-			note := x.ControlNote
-			if x.Control == protocol.ControlLaunching {
-				note = noteLaunchTimeout
+			if cur.Control == protocol.ControlParked {
+				return cur, err // nothing runs; stay parked
 			}
-			if x.Control == protocol.ControlParked {
+			return s.setControl(ctx, cur.SessionID, protocol.ControlUncertain, note, err.Error())
+		}
+		stale := false
+		out, err := s.transition(ctx, cur.SessionID, func(x *store.Session) bool {
+			if x.Control != cur.Control || x.ControlNote != cur.ControlNote || x.LaunchID != cur.LaunchID ||
+				x.CLIPID != cur.CLIPID || x.Generation != cur.Generation || !x.ControlSince.Equal(cur.ControlSince) {
+				stale = true
 				return false
 			}
-			x.SetControl(protocol.ControlParked, note, "")
-			x.Health = protocol.HealthExited
+			if x.Control == protocol.ControlWorker || x.Closed {
+				return false
+			}
+			return s.decideControl(x, st)
+		})
+		if err != nil || !stale || attempt >= 4 {
+			return out, err
 		}
-		if x.Control != protocol.ControlManual {
-			x.CLIPID = 0
+	}
+}
+
+// decideControl applies a host's handoff status to a session that is not
+// worker-controlled. It reports whether anything changed.
+func (s *Service) decideControl(x *store.Session, st link.HandoffStatus) bool {
+	before := *x
+	switch {
+	case st.LaunchID != "" && st.LaunchID == x.LaunchID && st.CLIPID > 0:
+		x.SetControl(protocol.ControlManual, noteCLIRunning, "")
+		x.CLIPID = st.CLIPID
+	case st.LaunchID != "" && st.LaunchID == x.LaunchID:
+		x.SetControl(protocol.ControlLaunching, "", "") // registered, CLI starting
+	case st.LaunchID != "":
+		x.SetControl(protocol.ControlUncertain, noteOtherLaunch, "the host tracks another launch ("+st.LaunchID+")")
+	case st.Expected != "" && st.Expected == x.LaunchID:
+		// Authorized and not yet used: a terminal may still start it. The
+		// authorization expires on the host, after which this parks.
+		if x.Control == protocol.ControlLaunching {
+			return false
 		}
-		return before.Control != x.Control || before.ControlNote != x.ControlNote || before.ControlDetail != x.ControlDetail || before.CLIPID != x.CLIPID
-	})
+		x.SetControl(protocol.ControlLaunching, "", "")
+	case st.Expected != "":
+		x.SetControl(protocol.ControlUncertain, noteOtherLaunch, "the host holds another launch authorization ("+st.Expected+")")
+	case len(st.Procs) > 0:
+		x.SetControl(protocol.ControlUncertain, noteProcRunning, fmt.Sprintf("processes still use this native session on %s: pids %v", x.Host, st.Procs))
+	case st.Worker && st.WorkerGen == x.Generation && st.WorkerClosing:
+		x.SetControl(protocol.ControlReleasing, "", "")
+	case st.Worker && st.WorkerGen == x.Generation && st.WorkerReady && st.WorkerNative == x.NativeSessionID:
+		x.SetControl(protocol.ControlWorker, "", "")
+		x.Health, x.Run = protocol.HealthResponsive, protocol.RunIdle
+	case st.Worker && st.WorkerGen == x.Generation && st.WorkerReady:
+		x.SetControl(protocol.ControlUncertain, noteUnexpected, "the worker reported native session "+st.WorkerNative)
+	case st.Worker && st.WorkerGen == x.Generation:
+		// Resuming: its ready or failure event settles the return.
+		if x.Control == protocol.ControlReturning {
+			return false
+		}
+		x.SetControl(protocol.ControlReturning, "", "")
+	case st.Worker:
+		x.SetControl(protocol.ControlUncertain, noteUnexpected, "a worker of another generation runs for this session")
+	default:
+		if x.Control == protocol.ControlParked {
+			return false
+		}
+		note := x.ControlNote
+		switch x.Control {
+		case protocol.ControlLaunching:
+			note = noteLaunchTimeout
+		case protocol.ControlReturning:
+			note = noteReturnFailed
+		}
+		x.SetControl(protocol.ControlParked, note, "")
+		x.Health = protocol.HealthExited
+	}
+	if x.Control != protocol.ControlManual {
+		x.CLIPID = 0
+	}
+	return before.Control != x.Control || before.ControlNote != x.ControlNote || before.ControlDetail != x.ControlDetail ||
+		before.CLIPID != x.CLIPID || before.Health != x.Health
 }
 
 // RunControlWatch reconciles sessions whose handoff did not progress in
-// time, and uncertain ones, until ctx ends.
+// time, and manual and uncertain ones, until ctx ends.
 func (s *Service) RunControlWatch(ctx context.Context) {
 	t := time.NewTicker(s.handoffTiming.watch)
 	defer t.Stop()
@@ -454,8 +521,8 @@ func (s *Service) RunControlWatch(ctx context.Context) {
 				due = age > s.handoffTiming.launchLimit
 			case protocol.ControlReturning:
 				due = age > s.handoffTiming.returnWait
-			case protocol.ControlUncertain:
-				due = true
+			case protocol.ControlUncertain, protocol.ControlManual:
+				due = true // manual: confirms the CLI still runs (an exit report may be lost)
 			}
 			if due {
 				s.reconcile(ctx, ses.SessionID)
@@ -466,12 +533,13 @@ func (s *Service) RunControlWatch(ctx context.Context) {
 
 // reconcile runs reconcileLocked unless a transition holds the session.
 func (s *Service) reconcile(ctx context.Context, id string) {
-	v, _ := s.sessionLocks.LoadOrStore(id, &sync.Mutex{})
-	m := v.(*sync.Mutex)
-	if !m.TryLock() {
-		return
+	l := s.sessionLock(id)
+	select {
+	case l <- struct{}{}:
+	default:
+		return // a transition holds the session
 	}
-	defer m.Unlock()
+	defer func() { <-l }()
 	ses, err := s.st.GetSession(ctx, id)
 	if err != nil || ses.Control == protocol.ControlWorker || ses.Closed {
 		return
@@ -489,7 +557,7 @@ func (s *Service) applyControlEvent(tx *store.Tx, ses *store.Session, ev link.Ho
 	case protocol.EvHandoffCLIStarted, protocol.EvHandoffCLIExited:
 		var p protocol.HandoffCLIPayload
 		_ = json.Unmarshal(ev.Payload, &p)
-		if p.LaunchID == "" || p.LaunchID != ses.LaunchID {
+		if ses.Closed || p.LaunchID == "" || p.LaunchID != ses.LaunchID {
 			s.log.Info("dropping event of another launch", "session", ses.SessionID, "type", ev.Type)
 			return true, nil
 		}

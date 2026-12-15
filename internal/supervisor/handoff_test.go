@@ -181,3 +181,100 @@ func TestDuplicateLauncherOfOneLaunch(t *testing.T) {
 		t.Fatal("second launcher of the same launch admitted")
 	}
 }
+
+func TestLaunchAuthorizationExpiresAndIsRevocable(t *testing.T) {
+	s := handoffSupervisor(t)
+	exp := link.HandoffExpect{SessionID: "ses_a", LaunchID: "launch_1", AgentType: protocol.AgentClaude, NativeID: hoNative, TTLMillis: 50}
+	if err := s.handoffExpect(exp); err != nil {
+		t.Fatal(err)
+	}
+	if st := s.handoffStatus(link.HandoffQuery{SessionID: "ses_a", NativeID: hoNative}); st.Expected != "launch_1" {
+		t.Fatalf("status: %+v", st)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if st := s.handoffStatus(link.HandoffQuery{SessionID: "ses_a", NativeID: hoNative}); st.Expected != "" {
+		t.Fatalf("expired authorization still reported: %+v", st)
+	}
+	reg := link.HandoffRegister{SessionID: "ses_a", LaunchID: "launch_1", NativeID: hoNative, LauncherPID: os.Getpid()}
+	if _, err := s.handoffRegister(reg); protocol.CodeOf(err) != protocol.ErrBusy {
+		t.Fatalf("expired launch admitted: %v", err)
+	}
+	// Revoked: the launcher is refused and a resume is no longer blocked by it.
+	exp.TTLMillis = 0
+	if err := s.handoffExpect(exp); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.handoffRevoke(link.HandoffRevoke{SessionID: "ses_a", LaunchID: "launch_other"}); err != nil {
+		t.Fatal(err)
+	}
+	if st := s.handoffStatus(link.HandoffQuery{SessionID: "ses_a"}); st.Expected != "launch_1" {
+		t.Fatal("revoking another launch withdrew this one")
+	}
+	if err := s.handoffRevoke(link.HandoffRevoke{SessionID: "ses_a", LaunchID: "launch_1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.handoffRegister(reg); protocol.CodeOf(err) != protocol.ErrBusy {
+		t.Fatalf("revoked launch admitted: %v", err)
+	}
+	s.mu.Lock()
+	err := s.handoffConflictLocked(hoNative, nil)
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatalf("revoked launch still blocks the native session: %v", err)
+	}
+	// Once registered, a launch can no longer be revoked.
+	if err := s.handoffExpect(exp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.handoffRegister(reg); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.handoffRevoke(link.HandoffRevoke{SessionID: "ses_a", LaunchID: "launch_1"}); protocol.CodeOf(err) != protocol.ErrBusy {
+		t.Fatalf("revoke of a registered launch: %v", err)
+	}
+}
+
+// A CLI that has already ended when its PID is reported (a zombie until the
+// launcher reaps it) is confirmed exited at once.
+func TestCLIGoneAtReportIsFinished(t *testing.T) {
+	s := handoffSupervisor(t)
+	if err := s.handoffExpect(link.HandoffExpect{SessionID: "ses_a", LaunchID: "launch_1", AgentType: protocol.AgentClaude, NativeID: hoNative}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.handoffRegister(link.HandoffRegister{SessionID: "ses_a", LaunchID: "launch_1", NativeID: hoNative, LauncherPID: os.Getpid()}); err != nil {
+		t.Fatal(err)
+	}
+	cli := exec.Command("true")
+	if err := cli.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cli.Process.Pid
+	for procStart(pid) != 0 { // wait until it is a zombie
+		time.Sleep(5 * time.Millisecond)
+	}
+	defer func() { _ = cli.Wait() }()
+	if err := s.handoffUpdate(link.HandoffUpdate{SessionID: "ses_a", LaunchID: "launch_1", CLIPID: pid}); err != nil {
+		t.Fatal(err)
+	}
+	if ev := lastEvent(s); ev.Type != protocol.EvHandoffCLIExited {
+		t.Fatalf("event %s", ev.Type)
+	}
+	if st := s.handoffStatus(link.HandoffQuery{SessionID: "ses_a"}); st.LaunchID != "" {
+		t.Fatalf("still tracked: %+v", st)
+	}
+}
+
+func TestStatusReportsWorkerReadiness(t *testing.T) {
+	s, ws := testSupervisor(t)
+	ws.generation = 7
+	if st := s.handoffStatus(link.HandoffQuery{SessionID: "ses_1"}); !st.Worker || st.WorkerReady || st.WorkerNative != "" {
+		t.Fatalf("starting worker: %+v", st)
+	}
+	s.mu.Lock()
+	ws.nativeID = hoNative
+	s.mu.Unlock()
+	ws.ready = true
+	if st := s.handoffStatus(link.HandoffQuery{SessionID: "ses_1"}); !st.WorkerReady || st.WorkerNative != hoNative || st.WorkerGen != 7 {
+		t.Fatalf("ready worker: %+v", st)
+	}
+}

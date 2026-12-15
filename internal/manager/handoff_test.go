@@ -308,7 +308,7 @@ func TestUncertainReleaseIsReconciled(t *testing.T) {
 	e2 := newHandoffEnv(t)
 	e2.h.set(link.OpRelease, func(any, any) error { return protocol.Errorf(protocol.ErrInternal, "timeout") })
 	_, _ = e2.svc.TakeControl(ctx, protocol.HandoffRequest{SessionID: e2.id})
-	e2.status(link.HandoffStatus{Worker: true, WorkerGen: e2.gen})
+	e2.status(link.HandoffStatus{Worker: true, WorkerGen: e2.gen, WorkerReady: true, WorkerNative: testNative})
 	if r, _ := e2.svc.CheckControl(ctx, protocol.HandoffRequest{SessionID: e2.id}); r.Control != protocol.ControlWorker {
 		t.Fatalf("check with the worker alive: %+v", r)
 	}
@@ -418,5 +418,171 @@ func TestResumeOfHandedOffNativeSessionIsRejected(t *testing.T) {
 		Host: "local", Cwd: "/w", Prompt: "p", ResumeSessionID: testNative})
 	if protocol.CodeOf(err) != protocol.ErrBusy {
 		t.Fatalf("start_session resuming a handed-off native session: %v", err)
+	}
+}
+
+// A host event applied while reconciliation asks the host must not be
+// overwritten by the older status.
+func TestReconcileDoesNotOverwriteNewerEvents(t *testing.T) {
+	ctx := context.Background()
+	e := newHandoffEnv(t)
+	if _, err := e.svc.TakeControl(ctx, protocol.HandoffRequest{SessionID: e.id}); err != nil {
+		t.Fatal(err)
+	}
+	ses := e.session()
+	// The status is taken before the launcher registered; cli_started lands
+	// before the decision is stored.
+	var once sync.Once
+	e.h.set(link.OpHandoffStatus, func(_, out any) error {
+		fired := false
+		once.Do(func() { fired = true })
+		if fired {
+			*out.(*link.HandoffStatus) = link.HandoffStatus{Expected: ses.LaunchID}
+			e.event(0, protocol.EvHandoffCLIStarted, protocol.HandoffCLIPayload{LaunchID: ses.LaunchID, PID: 42})
+			return nil
+		}
+		*out.(*link.HandoffStatus) = link.HandoffStatus{LaunchID: ses.LaunchID, CLIPID: 42}
+		return nil
+	})
+	if r, err := e.svc.CheckControl(ctx, protocol.HandoffRequest{SessionID: e.id}); err != nil || r.Control != protocol.ControlManual {
+		t.Fatalf("check during cli start: %+v %v", r, err)
+	}
+	// And a status showing the CLI is not applied over its exit.
+	var once2 sync.Once
+	e.h.set(link.OpHandoffStatus, func(_, out any) error {
+		fired := false
+		once2.Do(func() { fired = true })
+		if fired {
+			*out.(*link.HandoffStatus) = link.HandoffStatus{LaunchID: ses.LaunchID, CLIPID: 42}
+			e.event(0, protocol.EvHandoffCLIExited, protocol.HandoffCLIPayload{LaunchID: ses.LaunchID})
+			return nil
+		}
+		*out.(*link.HandoffStatus) = link.HandoffStatus{}
+		return nil
+	})
+	if r, err := e.svc.CheckControl(ctx, protocol.HandoffRequest{SessionID: e.id}); err != nil || r.Control != protocol.ControlParked {
+		t.Fatalf("check during cli exit: %+v %v", r, err)
+	}
+	if s := e.session(); s.CLIPID != 0 {
+		t.Fatalf("parked with cli pid %d", s.CLIPID)
+	}
+}
+
+// After a manager restart during a return, the session becomes worker-
+// controlled only once the resumed worker is ready with the same native
+// session; a failing resume parks it instead of closing the card.
+func TestUncertainReturnWaitsForReady(t *testing.T) {
+	ctx := context.Background()
+	e := newHandoffEnv(t)
+	ses := takeToManual(t, e)
+	e.event(0, protocol.EvHandoffCLIExited, protocol.HandoffCLIPayload{LaunchID: ses.LaunchID})
+	var gen int64
+	e.h.set(link.OpResumeWorker, func(body, _ any) error { gen = body.(link.StartWorker).Generation; return nil })
+	_, _ = e.svc.ReturnControl(ctx, protocol.HandoffRequest{SessionID: e.id}) // times out while returning
+	if err := e.svc.RecordHandoffStartup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.status(link.HandoffStatus{Worker: true, WorkerGen: gen})
+	if r, _ := e.svc.CheckControl(ctx, protocol.HandoffRequest{SessionID: e.id}); r.Control != protocol.ControlReturning {
+		t.Fatalf("not yet ready: %+v", r)
+	}
+	if _, err := e.svc.SendMessage(ctx, protocol.SendMessageRequest{CommandID: "m", SessionID: e.id, Text: "x"}); protocol.CodeOf(err) != protocol.ErrBusy {
+		t.Fatalf("send before ready: %v", err)
+	}
+	e.event(gen, protocol.EvSessionStartFailed, protocol.FailurePayload{Detail: "No conversation found"})
+	if s := e.session(); s.Closed || s.Control != protocol.ControlParked {
+		t.Fatalf("after failed resume: closed=%v %q", s.Closed, s.Control)
+	}
+	// A ready worker of another native session is not accepted either.
+	e.h.set(link.OpResumeWorker, func(body, _ any) error { gen = body.(link.StartWorker).Generation; return nil })
+	_, _ = e.svc.ReturnControl(ctx, protocol.HandoffRequest{SessionID: e.id})
+	e.status(link.HandoffStatus{Worker: true, WorkerGen: gen, WorkerReady: true, WorkerNative: "other"})
+	if r, _ := e.svc.CheckControl(ctx, protocol.HandoffRequest{SessionID: e.id}); r.Control != protocol.ControlUncertain {
+		t.Fatalf("foreign native: %+v", r)
+	}
+	e.status(link.HandoffStatus{Worker: true, WorkerGen: gen, WorkerReady: true, WorkerNative: testNative})
+	if r, _ := e.svc.CheckControl(ctx, protocol.HandoffRequest{SessionID: e.id}); r.Control != protocol.ControlWorker {
+		t.Fatalf("ready: %+v", r)
+	}
+}
+
+// A launch whose authorization may have reached the host is withdrawn
+// before the session parks; if that cannot be confirmed it stays blocked
+// while the host still holds the authorization.
+func TestFailedLaunchIsRevoked(t *testing.T) {
+	ctx := context.Background()
+	e := newHandoffEnv(t)
+	e.h.set(link.OpHandoffExpect, func(any, any) error { return protocol.Errorf(protocol.ErrInternal, "timeout") })
+	if _, err := e.svc.TakeControl(ctx, protocol.HandoffRequest{SessionID: e.id}); err == nil {
+		t.Fatal("lost authorization reported as success")
+	}
+	calls := e.h.callsOf()
+	if calls[len(calls)-1] != link.OpHandoffRevoke {
+		t.Fatalf("no revoke: %v", calls)
+	}
+	if s := e.session(); s.Control != protocol.ControlParked || s.ControlNote != noteLaunchRejected {
+		t.Fatalf("after revoked launch: %q %q", s.Control, s.ControlNote)
+	}
+	// Revoke unreachable too: uncertain, and Close refuses it.
+	e.h.set(link.OpHandoffRevoke, func(any, any) error { return protocol.Errorf(protocol.ErrHostUnreachable, "down") })
+	_, _ = e.svc.TakeControl(ctx, protocol.HandoffRequest{SessionID: e.id})
+	ses := e.session()
+	if ses.Control != protocol.ControlUncertain {
+		t.Fatalf("after unconfirmed revoke: %q", ses.Control)
+	}
+	if _, err := e.svc.CloseSession(ctx, protocol.CloseSessionRequest{CommandID: "c1", SessionID: e.id}); protocol.CodeOf(err) != protocol.ErrBusy {
+		t.Fatalf("close while a launch may be authorized: %v", err)
+	}
+	// The host still holds it: launching (a terminal may start it), not parked.
+	e.status(link.HandoffStatus{Expected: ses.LaunchID})
+	if r, _ := e.svc.CheckControl(ctx, protocol.HandoffRequest{SessionID: e.id}); r.Control != protocol.ControlLaunching {
+		t.Fatalf("authorization held: %+v", r)
+	}
+	// It expired on the host: parked.
+	e.status(link.HandoffStatus{})
+	if r, _ := e.svc.CheckControl(ctx, protocol.HandoffRequest{SessionID: e.id}); r.Control != protocol.ControlParked || r.Note != noteLaunchTimeout {
+		t.Fatalf("authorization expired: %+v", r)
+	}
+	// A late launcher event for the session after it closed changes nothing.
+	if _, err := e.svc.CloseSession(ctx, protocol.CloseSessionRequest{CommandID: "c2", SessionID: e.id}); err != nil {
+		t.Fatal(err)
+	}
+	e.event(0, protocol.EvHandoffCLIStarted, protocol.HandoffCLIPayload{LaunchID: ses.LaunchID, PID: 42})
+	if s := e.session(); !s.Closed || s.Control != protocol.ControlParked {
+		t.Fatalf("closed session moved: closed=%v %q", s.Closed, s.Control)
+	}
+}
+
+// The control watch also confirms manual sessions, so a lost exit report
+// does not leave one stuck.
+func TestWatchReconcilesManual(t *testing.T) {
+	e := newHandoffEnv(t)
+	takeToManual(t, e)
+	e.status(link.HandoffStatus{})
+	e.svc.handoffTiming.watch = 10 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go e.svc.RunControlWatch(ctx)
+	deadline := time.Now().Add(2 * time.Second)
+	for e.session().Control != protocol.ControlParked {
+		if time.Now().After(deadline) {
+			t.Fatalf("manual session not reconciled: %q", e.session().Control)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Waiting for a session held by a long transition ends with the caller.
+func TestSessionLockHonorsContext(t *testing.T) {
+	e := newHandoffEnv(t)
+	unlock, err := e.svc.lockSession(context.Background(), e.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := e.svc.SendMessage(ctx, protocol.SendMessageRequest{CommandID: "m", SessionID: e.id, Text: "x"}); protocol.CodeOf(err) != protocol.ErrBusy {
+		t.Fatalf("send behind a held lock: %v", err)
 	}
 }

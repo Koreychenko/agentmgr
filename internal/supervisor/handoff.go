@@ -40,10 +40,30 @@ type manualCLI struct {
 	done                          chan struct{}
 }
 
+// expectation is an authorized launch waiting for its launcher.
+type expectation struct {
+	link.HandoffExpect
+	until time.Time
+}
+
+// defaultExpectTTL bounds an authorization whose manager set no TTL.
+const defaultExpectTTL = 3 * time.Minute
+
+// pruneExpectLocked drops expired launch authorizations. s.mu must be held.
+func (s *Supervisor) pruneExpectLocked() {
+	now := time.Now()
+	for id, e := range s.expect {
+		if !now.Before(e.until) {
+			delete(s.expect, id)
+		}
+	}
+}
+
 // handoffConflictLocked rejects using nativeID while a terminal launch is
 // authorized or a tracked CLI runs, or while other processes name it.
 // s.mu must be held.
 func (s *Supervisor) handoffConflictLocked(nativeID string, procs []int) error {
+	s.pruneExpectLocked()
 	for _, e := range s.expect {
 		if e.NativeID == nativeID {
 			return protocol.Errorf(protocol.ErrBusy, "a terminal launch for this native session is pending")
@@ -68,6 +88,7 @@ func (s *Supervisor) otherProcs(nativeID string) []int {
 		return nil
 	}
 	s.mu.Lock()
+	s.pruneExpectLocked()
 	skip := map[int]bool{os.Getpid(): true}
 	for _, ws := range s.workers {
 		if ws.nativeID == nativeID {
@@ -131,7 +152,25 @@ func (s *Supervisor) handoffExpect(in link.HandoffExpect) error {
 	if err := s.handoffConflictLocked(in.NativeID, procs); err != nil {
 		return err
 	}
-	s.expect[in.SessionID] = in
+	ttl := time.Duration(in.TTLMillis) * time.Millisecond
+	if ttl <= 0 {
+		ttl = defaultExpectTTL
+	}
+	s.expect[in.SessionID] = expectation{HandoffExpect: in, until: time.Now().Add(ttl)}
+	return nil
+}
+
+// handoffRevoke withdraws an unused launch authorization, so that the
+// manager can confirm no launcher will run for it.
+func (s *Supervisor) handoffRevoke(in link.HandoffRevoke) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if m := s.manual[in.SessionID]; m != nil && m.launchID == in.LaunchID {
+		return protocol.Errorf(protocol.ErrBusy, "the launcher of this launch has already registered")
+	}
+	if e, ok := s.expect[in.SessionID]; ok && e.LaunchID == in.LaunchID {
+		delete(s.expect, in.SessionID)
+	}
 	return nil
 }
 
@@ -143,11 +182,15 @@ func (s *Supervisor) handoffStatus(in link.HandoffQuery) link.HandoffStatus {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.pruneExpectLocked()
 	st := link.HandoffStatus{Instance: s.instance, Procs: procs}
 	if ws := s.workers[in.SessionID]; ws != nil {
 		ws.mu.Lock()
-		st.Worker, st.WorkerGen, st.WorkerClosing = true, ws.generation, ws.closing
+		st.Worker, st.WorkerGen, st.WorkerClosing, st.WorkerReady = true, ws.generation, ws.closing, ws.ready
 		ws.mu.Unlock()
+		if st.WorkerReady {
+			st.WorkerNative = ws.nativeID
+		}
 	}
 	if m := s.manual[in.SessionID]; m != nil {
 		st.LaunchID, st.CLIPID = m.launchID, m.cliPID
@@ -177,6 +220,7 @@ func (s *Supervisor) handoffRegister(in link.HandoffRegister) (link.HandoffGo, e
 	}
 	found := s.procs(in.NativeID)
 	s.mu.Lock()
+	s.pruneExpectLocked()
 	var agent protocol.AgentType
 	if in.CLIPID == 0 {
 		e, ok := s.expect[in.SessionID]
@@ -245,8 +289,13 @@ func (s *Supervisor) handoffUpdate(in link.HandoffUpdate) error {
 		}
 		m.cliPID, m.cliStart = in.CLIPID, procStart(in.CLIPID)
 		m.exclude[in.CLIPID] = true
+		gone := m.cliStart == 0
 		s.mu.Unlock()
 		s.emit(in.SessionID, "", 0, protocol.EvHandoffCLIStarted, "started", protocol.HandoffCLIPayload{LaunchID: in.LaunchID, PID: in.CLIPID})
+		if gone {
+			// Already ended (or a zombie): the process table cannot follow it.
+			s.finishManual(m, nil, "the CLI process ended")
+		}
 		return nil
 	}
 	s.mu.Unlock()

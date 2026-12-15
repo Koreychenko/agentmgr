@@ -322,7 +322,10 @@ func (s *Service) SendMessage(ctx context.Context, req protocol.SendMessageReque
 		req.Delivery = protocol.DeliverQueue
 	}
 	// Held until the run is recorded, so a takeover sees it as running.
-	unlock := s.lockSession(req.SessionID)
+	unlock, err := s.lockSession(ctx, req.SessionID)
+	if err != nil {
+		return protocol.SendMessageResponse{}, err
+	}
 	defer unlock()
 	ses, h, err := s.openSession(ctx, req.SessionID)
 	if err != nil {
@@ -444,7 +447,10 @@ func (s *Service) InterruptRun(ctx context.Context, req protocol.InterruptRunReq
 	if err != nil {
 		return protocol.OK{}, err
 	}
-	unlock := s.lockSession(run.SessionID)
+	unlock, err := s.lockSession(ctx, run.SessionID)
+	if err != nil {
+		return protocol.OK{}, err
+	}
 	defer unlock()
 	ses, h, err := s.openSession(ctx, run.SessionID)
 	if err != nil {
@@ -461,7 +467,10 @@ func (s *Service) InterruptRun(ctx context.Context, req protocol.InterruptRunReq
 // CloseSession asks the worker to exit; the session is closed on session.exited.
 func (s *Service) CloseSession(ctx context.Context, req protocol.CloseSessionRequest) (protocol.OK, error) {
 	return command(ctx, s, req.CommandID, "close_session", req, func() (protocol.OK, error) {
-		unlock := s.lockSession(req.SessionID)
+		unlock, err := s.lockSession(ctx, req.SessionID)
+		if err != nil {
+			return protocol.OK{}, err
+		}
 		defer unlock()
 		ses, err := s.st.GetSession(ctx, req.SessionID)
 		if err != nil {
@@ -475,6 +484,12 @@ func (s *Service) CloseSession(ctx context.Context, req protocol.CloseSessionReq
 		case protocol.ControlParked:
 			// Confirmed: neither a worker nor the CLI uses the session.
 			return protocol.OK{OK: true}, s.markClosed(ctx, ses.SessionID, "closed_while_parked")
+		case protocol.ControlUncertain:
+			if _, herr := s.host(ses.Host); herr != nil {
+				// The host left the configuration: nothing here can reach it.
+				return protocol.OK{OK: true}, s.markClosed(ctx, ses.SessionID, "closed_host_unknown")
+			}
+			return protocol.OK{}, manualErr(ses.Control)
 		default:
 			return protocol.OK{}, manualErr(ses.Control)
 		}
