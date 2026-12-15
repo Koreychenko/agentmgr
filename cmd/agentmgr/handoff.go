@@ -46,8 +46,14 @@ func handoffRunCmd(ctx context.Context, fs *flag.FlagSet, cfgPath *string, args 
 	// CLI itself gets them with default handling.
 	sigs := make(chan os.Signal, 8)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGQUIT)
+	hangup := make(chan struct{})
 	go func() {
-		for range sigs {
+		var once bool
+		for sig := range sigs {
+			if sig == syscall.SIGHUP && !once {
+				once = true
+				close(hangup)
+			}
 		}
 	}()
 	ctx = context.WithoutCancel(ctx)
@@ -102,7 +108,27 @@ func handoffRunCmd(ctx context.Context, fs *flag.FlagSet, cfgPath *string, args 
 			}
 		}
 	}()
+	// The terminal (or its SSH connection) is gone: nobody can use or exit
+	// the CLI any more, and some CLIs survive the hangup without a tty.
+	// End it so its exit can be confirmed, rather than leave an orphan.
+	exited := make(chan struct{})
+	go func() {
+		select {
+		case <-exited:
+			return
+		case <-hangup:
+		}
+		for _, sig := range []syscall.Signal{syscall.SIGHUP, syscall.SIGTERM, syscall.SIGKILL} {
+			_ = cmd.Process.Signal(sig)
+			select {
+			case <-exited:
+				return
+			case <-time.After(5 * time.Second):
+			}
+		}
+	}()
 	werr := cmd.Wait()
+	close(exited)
 	close(done)
 	update = link.HandoffUpdate{SessionID: *session, LaunchID: *launch, Exited: true}
 	if st := cmd.ProcessState; st != nil {

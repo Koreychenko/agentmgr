@@ -294,7 +294,7 @@ func CodeOf(err error) ErrorCode {
 // Command DTOs (MCP and HTTP API).
 
 type StartSessionRequest struct {
-	ResumeSessionID string    `json:"resume_session_id,omitempty" jsonschema:"Native ID of a stopped session on the same host and in the same cwd: the full UUID for Claude, OMP or Codex; for OpenCode its own session ID (ses_ followed by 26 letters and digits, e.g. ses_d8be7f37fffequusAqKDCqizln). Never an agentmgr session_id (ses_<uuid>)."`
+	ResumeSessionID string    `json:"resume_session_id,omitempty" jsonschema:"Native ID of a stopped session on the same host and in the same cwd: the full UUID for Claude, OMP, Codex or Hermes; for OpenCode its own session ID (ses_ followed by 26 letters and digits, e.g. ses_d8be7f37fffequusAqKDCqizln); for Cline its session ID (e.g. 1797330136026_hbSyZ_cli). Never an agentmgr session_id (ses_<uuid>)."`
 	CommandID       string    `json:"command_id" jsonschema:"unique idempotency key; reuse the same value when retrying"`
 	AgentType       AgentType `json:"agent_type" jsonschema:"omp, claude, codex, cline, hermes or opencode"`
 	Host            string    `json:"host" jsonschema:"host name as list_hosts shows it; local is this machine"`
