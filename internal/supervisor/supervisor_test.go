@@ -32,7 +32,7 @@ func TestResumeReservesNativeSessionDuringStartup(t *testing.T) {
 			return nil, context.Canceled
 		},
 	}
-	in := link.StartWorker{SessionID: "ses_a", AgentType: protocol.AgentClaude, ResumeSessionID: "bf93b17c-f870-4822-a59e-fdb58daaa208"}
+	in := link.StartWorker{SessionID: "ses_a", AgentType: protocol.AgentClaude, Prompt: "p", ResumeSessionID: "bf93b17c-f870-4822-a59e-fdb58daaa208"}
 	if err := s.start(in); err != nil {
 		t.Fatal(err)
 	}

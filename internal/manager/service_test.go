@@ -124,7 +124,8 @@ func TestStartSessionValidation(t *testing.T) {
 		{CommandID: "v3", AgentType: "gpt", Host: "local", Cwd: "/a", Prompt: "p"},
 		{CommandID: "v4", AgentType: protocol.AgentOMP, Host: "local", Cwd: "/a", Prompt: "p", ResumeSessionID: "../session.jsonl"},
 		{CommandID: "v5", AgentType: protocol.AgentClaude, Host: "local", Cwd: "/a", Prompt: "p", ResumeSessionID: "ses_123"},
-		{CommandID: "v6", AgentType: protocol.AgentHermes, Host: "local", Cwd: "/a", Prompt: "p", ResumeSessionID: "bf93b17c-f870-4822-a59e-fdb58daaa208"},
+		{CommandID: "v6", AgentType: protocol.AgentHermes, Host: "local", Cwd: "/a", Prompt: "p", ResumeSessionID: "1797330136026_hbSyZ_cli"},
+		{CommandID: "v7", AgentType: protocol.AgentCline, Host: "local", Cwd: "/a", Prompt: "p", ResumeSessionID: "bf93b17c-f870-4822-a59e-fdb58daaa208"},
 	} {
 		if _, err := svc.StartSession(context.Background(), req); err == nil {
 			t.Fatalf("%s: expected error", req.CommandID)
