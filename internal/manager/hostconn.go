@@ -323,7 +323,13 @@ func (h *HostConn) session(ctx context.Context) error {
 			}
 		}
 	}()
-	time.Sleep(200 * time.Millisecond) // let the immediate backlog drain first
+	// Reconcile only once the backlog up to the snapshot is applied, so that
+	// state recorded before it (e.g. background work that ended during the
+	// outage) is never shown as current in between.
+	time.Sleep(200 * time.Millisecond)
+	for wait := time.Now().Add(10 * time.Second); max(applied.Load(), seq) < snap.LastSeq && time.Now().Before(wait) && ctx.Err() == nil; {
+		time.Sleep(20 * time.Millisecond)
+	}
 	h.mu.Lock()
 	h.lost = false
 	h.mu.Unlock()

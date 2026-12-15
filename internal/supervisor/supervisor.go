@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -88,6 +89,41 @@ type wstate struct {
 	stalled      bool
 	usage        *protocol.Usage // latest snapshot not yet sent, or nil
 	usageSentAt  time.Time
+	// background is the process's background work as its adapter last
+	// reported it (none until then); it outlives turns, not the process.
+	background protocol.BackgroundPayload
+	// selfTurn: the agent runs a turn that began while no controller turn
+	// was active; it ends with the agent's next turn result.
+	selfTurn bool
+	// turnDue: when the agent announced a turn of its own that has not
+	// started yet (zero: none). It counts as that turn for followUpWait.
+	turnDue time.Time
+	bgSent  protocol.BackgroundPayload // last background.changed sent
+	// bgMu orders background.changed events of the pump and the watchdog.
+	bgMu sync.Mutex
+}
+
+// followUpWait bounds how long an announced turn of the agent's own counts
+// as running before it starts, so a turn that never comes cannot wedge it.
+const followUpWait = 10 * time.Second
+
+// backgroundLocked is the worker's current background state: the adapter's
+// report plus a turn the agent started by itself. ws.mu must be held.
+func (ws *wstate) backgroundLocked() protocol.BackgroundPayload {
+	due := !ws.turnDue.IsZero() && time.Since(ws.turnDue) < followUpWait
+	p := protocol.BackgroundPayload{State: ws.background.State, Tasks: slices.Clone(ws.background.Tasks), Turn: ws.selfTurn || due}
+	if p.State == "" {
+		p.State = protocol.BackgroundNone
+	}
+	if p.Turn && p.State == protocol.BackgroundNone {
+		p.State = protocol.BackgroundRunning
+	}
+	return p
+}
+
+// turnActive reports whether a run state is a controller turn in progress.
+func turnActive(r protocol.RunState) bool {
+	return r == protocol.RunRunning || r == protocol.RunStalled || r == protocol.RunWaitingInput || r == protocol.RunWaitingPermission
 }
 
 // usageEvery limits how often a worker's usage snapshot is sent to the manager.
@@ -480,6 +516,9 @@ func (s *Supervisor) release(sessionID string) error {
 	case ws.run == protocol.RunRunning || ws.run == protocol.RunStalled || ws.run == protocol.RunWaitingInput || ws.run == protocol.RunWaitingPermission:
 		ws.mu.Unlock()
 		return protocol.Errorf(protocol.ErrBusy, "a turn is running; wait until it ends")
+	case ws.backgroundLocked().State.Active():
+		ws.mu.Unlock()
+		return protocol.Errorf(protocol.ErrBusy, "background work may still be running; wait until it ends")
 	}
 	ws.closing, ws.handoff = true, true
 	w := ws.w
@@ -620,6 +659,29 @@ func (s *Supervisor) pump(ws *wstate) {
 				ws.mu.Unlock()
 				s.flushUsage(ws, false)
 			}
+		case adapter.Background:
+			if ev.Background == nil {
+				continue
+			}
+			ws.mu.Lock()
+			ws.background = *ev.Background
+			ws.mu.Unlock()
+			s.syncBackground(ws)
+		case adapter.TurnStarted:
+			ws.mu.Lock()
+			if !turnActive(ws.run) {
+				ws.selfTurn = true
+			}
+			ws.turnDue = time.Time{}
+			ws.mu.Unlock()
+			s.syncBackground(ws)
+		case adapter.TurnExpected:
+			ws.mu.Lock()
+			if !turnActive(ws.run) && !ws.selfTurn {
+				ws.turnDue = time.Now()
+			}
+			ws.mu.Unlock()
+			s.syncBackground(ws)
 		case adapter.TaskCompleted:
 			s.emit(ws.sessionID, runID, ws.generation, protocol.EvTaskCompleted, "worker_reported",
 				protocol.TaskCompletedPayload{Summary: ev.Text})
@@ -634,12 +696,32 @@ func (s *Supervisor) pump(ws *wstate) {
 			}
 			s.flushUsage(ws, true)
 			ws.mu.Lock()
-			ws.run, ws.toolsActive, ws.stalled = state, 0, false
+			ws.run, ws.toolsActive, ws.stalled, ws.selfTurn, ws.turnDue = state, 0, false, false, time.Time{}
 			ws.mu.Unlock()
 			s.emit(ws.sessionID, runID, ws.generation, typ, "", payload)
+			s.syncBackground(ws)
 		}
 	}
 	s.exited(ws)
+}
+
+// syncBackground sends the worker's background state when it changed.
+func (s *Supervisor) syncBackground(ws *wstate) {
+	ws.bgMu.Lock()
+	defer ws.bgMu.Unlock()
+	ws.mu.Lock()
+	p, sent := ws.backgroundLocked(), ws.bgSent
+	if sent.State == "" {
+		sent.State = protocol.BackgroundNone // a process starts with none
+	}
+	if p.State == sent.State && p.Turn == sent.Turn && slices.Equal(p.Tasks, sent.Tasks) {
+		ws.mu.Unlock()
+		return
+	}
+	ws.bgSent = p
+	runID := ws.runID
+	ws.mu.Unlock()
+	s.emit(ws.sessionID, runID, ws.generation, protocol.EvBackgroundChanged, "", p)
 }
 
 func (s *Supervisor) clearStall(ws *wstate) {
@@ -716,6 +798,7 @@ func (s *Supervisor) watch(ws *wstate) {
 		case <-tick.C:
 		}
 		s.flushUsage(ws, false)
+		s.syncBackground(ws) // an announced turn that did not start expires
 		now := time.Now()
 		ws.mu.Lock()
 		w, ready, run, runID := ws.w, ws.ready, ws.run, ws.runID

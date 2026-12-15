@@ -45,6 +45,9 @@ type worker struct {
 	interrupt bool
 	ready     bool // touched only by the reader goroutine
 	usage     adapter.UsageTracker
+	bg        background      // reader goroutine only
+	inTurn    bool            // between a turn's init and its result; reader goroutine only
+	notified  map[string]bool // task runs whose end notification was seen; reader goroutine only
 
 	// Prompt-less resume (returning after a manual takeover): readiness is
 	// the answer to an initialize control request plus a frame confirming
@@ -213,9 +216,14 @@ type streamFrame struct {
 	Model        string                       `json:"model"`
 	ModelUsage   map[string]claudeModelTokens `json:"modelUsage"`
 	TaskID       string                       `json:"task_id"`
+	RunID        string                       `json:"run_id"`
 	SubagentType string                       `json:"subagent_type"`
 	Status       string                       `json:"status"`
-	Usage        struct {
+	// Background task lifecycle (see background.go).
+	Tasks          json.RawMessage `json:"tasks"`
+	IsBackgrounded *bool           `json:"is_backgrounded"`
+	Patch          json.RawMessage `json:"patch"`
+	Usage          struct {
 		TotalTokens int64 `json:"total_tokens"`
 	} `json:"usage"`
 	ToolUseResult json.RawMessage `json:"tool_use_result"`
@@ -304,13 +312,48 @@ func (w *worker) handle(f streamFrame) {
 				w.ready = true // init repeats on every turn; report readiness once
 				w.em.Emit(adapter.Event{Kind: adapter.Ready, NativeSessionID: f.SessionID})
 			}
+			// Every turn starts with init, also one that Claude Code starts by
+			// itself (e.g. on a background task's notification); a message
+			// queued during a turn joins that turn and has no init of its own.
+			w.inTurn = true
+			w.em.Emit(adapter.Event{Kind: adapter.TurnStarted})
 			w.emitUsage()
 		case "task_started":
 			w.usage.Subagent(protocol.SubagentUsage{ID: f.TaskID, Type: f.SubagentType, Status: "running"})
 			w.emitUsage()
+			if f.IsBackgrounded != nil && *f.IsBackgrounded {
+				w.bg.backgrounded(f.TaskID)
+			}
+		case "task_updated":
+			var p taskPatch
+			if json.Unmarshal(f.Patch, &p) == nil {
+				if p.IsBackgrounded != nil && *p.IsBackgrounded {
+					w.bg.backgrounded(f.TaskID)
+				}
+				if terminalTaskStatus(p.Status) {
+					w.bg.ended(f.TaskID)
+				}
+			}
 		case "task_notification":
 			w.usage.Subagent(protocol.SubagentUsage{ID: f.TaskID, Status: f.Status, Tokens: f.Usage.TotalTokens})
 			w.emitUsage()
+			w.bg.ended(f.TaskID)
+			key := f.TaskID + "/" + f.RunID
+			if w.notified == nil {
+				w.notified = map[string]bool{}
+			}
+			first := !w.notified[key]
+			w.notified[key] = true
+			if !w.inTurn && first { // a repeated notification starts nothing
+				// Claude Code takes a turn of its own on it; announced before
+				// the level drops, so the worker never looks idle in between.
+				w.em.Emit(adapter.Event{Kind: adapter.TurnExpected})
+			}
+		case "background_tasks_changed":
+			w.bg.setLevel(f.Tasks)
+		}
+		if p := w.bg.changed(); p != nil {
+			w.em.Emit(adapter.Event{Kind: adapter.Background, Background: p})
 		}
 	case "assistant":
 		w.em.Emit(adapter.Event{Kind: adapter.Progress})
@@ -343,6 +386,7 @@ func (w *worker) handle(f streamFrame) {
 			w.emitUsage()
 		}
 	case "result":
+		w.inTurn = false
 		if len(f.ModelUsage) > 0 {
 			// Cumulative for the process, subagents included.
 			by := map[string]protocol.Tokens{}

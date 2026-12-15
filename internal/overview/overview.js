@@ -28,6 +28,19 @@ const controls = {
   returning: ['Returning to worker', 'warn'], uncertain: ['Ownership uncertain', 'bad'],
 };
 
+// isActive mirrors activeSession in panelmodel.go: a turn runs, or background
+// work the worker reliably reports runs across turns. Quiet is not stale.
+const isActive = s => !s.closed && !s.stale && (s.run === 'running' || s.background === 'running');
+
+function backgroundBadge(s) {
+  if (s.background === 'running') {
+    const n = s.background_tasks || 0;
+    return [n === 1 ? 'Background · 1 task' : n > 1 ? `Background · ${n} tasks` : 'Background work', 'good'];
+  }
+  if (s.background === 'unknown') return ['Background work unknown', 'warn'];
+  return null;
+}
+
 function sessionCard(s, now) {
   const card = el('article');
   const row = el('div', '', 'row');
@@ -50,6 +63,10 @@ function sessionCard(s, now) {
     const tone = s.run === 'failed' ? 'bad' : s.run === 'running' ? 'good' : s.attention.length ? 'warn' : '';
     badge(turns[s.run], tone);
   }
+  // Work that outlives the turn, reported apart from the turn state.
+  const bg = backgroundBadge(s);
+  if (bg) badge(...bg);
+  if (s.quiet && isActive(s)) badge('Quiet');
   // More than one request can remain open even if the run state changes.
   for (const kind of ['input', 'permission']) {
     if (s.attention.includes(kind) && s.run !== `waiting_${kind}`) badge(`Needs ${kind}`, 'warn');
@@ -67,14 +84,17 @@ function sessionCard(s, now) {
 }
 
 function render(sessions, now) {
-  const attention = [], active = [], quiet = [], idle = [];
+  const attention = [], active = [], lost = [], idle = [];
   for (const s of sessions) {
     if (s.attention.length) attention.push(s);
-    else if (!s.closed && s.run === 'running') (s.stale ? quiet : active).push(s);
+    else if (isActive(s)) active.push(s);
+    // Last known busy, but not observed now. (A manager marks a lost host
+    // link for attention; older managers also mark quiet as stale.)
+    else if (!s.closed && s.stale && (s.run === 'running' || s.background)) lost.push(s);
     else idle.push(s);
   }
   const groups = [['Needs attention', attention, 'attention'], ['Active', active]];
-  if (quiet.length) groups.push(['No recent contact', quiet]);
+  if (lost.length) groups.push(['No recent contact', lost]);
   groups.push(['Idle & finished', idle]);
   const sections = document.createDocumentFragment();
   const counts = document.createDocumentFragment();

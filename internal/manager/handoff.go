@@ -168,6 +168,14 @@ func (s *Service) takeable(ctx context.Context, ses store.Session) error {
 	if len(reqs) > 0 {
 		return protocol.Errorf(protocol.ErrBusy, "a question or permission request is open; resolve it first")
 	}
+	// The host supervisor refuses too; this answers without asking it.
+	bg, err := s.st.Background(ctx, ses.SessionID, ses.Generation)
+	if err != nil {
+		return err
+	}
+	if bg.Active() {
+		return protocol.Errorf(protocol.ErrBusy, "background work may still be running; take control when it ends (it is never interrupted)")
+	}
 	return nil
 }
 

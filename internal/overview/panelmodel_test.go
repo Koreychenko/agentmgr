@@ -88,3 +88,63 @@ func badgeTexts(bs []PanelBadge) string {
 	}
 	return strings.Join(out, "|")
 }
+
+// Background work keeps a session active across turns; quiet is not stale;
+// unknown background work is never shown as active; takeover waits for it.
+func TestPanelBackground(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-time.Hour)
+	confirmed := now
+	ses := func(id string, f func(*protocol.OverviewSession)) protocol.OverviewSession {
+		s := protocol.OverviewSession{SessionID: id, RunID: "r", Host: "local", AgentType: protocol.AgentClaude,
+			Run: protocol.RunCompleted, Health: protocol.HealthResponsive, LastContactAt: &old, Quiet: true, Attention: []string{}}
+		f(&s)
+		return s
+	}
+	snap := &protocol.Overview{SnapshotAt: now, Sessions: []protocol.OverviewSession{
+		ses("ses_background", func(s *protocol.OverviewSession) {
+			s.Background, s.BackgroundTasks = protocol.BackgroundRunning, 2
+		}),
+		ses("ses_followup", func(s *protocol.OverviewSession) { s.Background, s.Quiet = protocol.BackgroundRunning, false }),
+		ses("ses_unknown", func(s *protocol.OverviewSession) { s.Background = protocol.BackgroundUnknown }),
+		ses("ses_quietidle", func(s *protocol.OverviewSession) {}),
+		ses("ses_lost", func(s *protocol.OverviewSession) {
+			s.Health, s.Stale, s.Quiet, s.Background, s.Attention = protocol.HealthUnreachable, true, false, protocol.BackgroundUnknown, []string{"unreachable"}
+		}),
+	}}
+	v := BuildPanel(snap, Status{Connected: true, Live: true, ConfirmedAt: &confirmed}, false, now)
+	if v.Counts != "1 needs attention · 2 active · 2 idle & finished" {
+		t.Fatalf("counts: %s", v.Counts)
+	}
+	cards := map[string]PanelCard{}
+	group := map[string]string{}
+	for _, g := range v.Groups {
+		for _, c := range g.Cards {
+			cards[c.Key], group[c.Key] = c, g.Title
+		}
+	}
+	for _, c := range []struct{ key, group, badges, hint string }{
+		{"ses_background", "Active", "Responsive|Turn complete|Background · 2 tasks|Quiet", "Available when its background work ends; it is never interrupted."},
+		{"ses_followup", "Active", "Responsive|Turn complete|Background work", "Available when its background work ends; it is never interrupted."},
+		{"ses_unknown", "Idle & finished", "Responsive|Turn complete|Background work unknown", "Background work was started and its end is not confirmed."},
+		{"ses_quietidle", "Idle & finished", "Responsive|Turn complete", ""},
+		{"ses_lost", "Needs attention", "Unreachable · state unknown|Stale|Last turn state: Turn complete|Background work unknown", ""},
+	} {
+		got := cards[c.key]
+		if group[c.key] != c.group || badgeTexts(got.Badges) != c.badges || got.Hint != c.hint {
+			t.Errorf("%s: group %q badges %q hint %q", c.key, group[c.key], badgeTexts(got.Badges), got.Hint)
+		}
+	}
+	// Quiet idle sessions can be taken over; nothing with background work can.
+	if a := cards["ses_quietidle"].Actions; len(a) != 1 || !a[0].Enabled {
+		t.Errorf("quiet idle actions: %+v", a)
+	}
+	for _, key := range []string{"ses_background", "ses_followup", "ses_unknown"} {
+		if a := cards[key].Actions; len(a) != 1 || a[0].Enabled {
+			t.Errorf("%s actions: %+v", key, a)
+		}
+	}
+	if a := cards["ses_lost"].Actions; len(a) != 0 {
+		t.Errorf("lost actions: %+v", a)
+	}
+}

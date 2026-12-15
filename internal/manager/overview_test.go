@@ -164,13 +164,14 @@ func TestOverviewQuietUnreachableFailed(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if s := oneSession(t, svc); !s.Stale || s.Health != protocol.HealthResponsive || len(s.Attention) != 0 || !s.LastContactAt.Equal(old) {
+	// Quiet is not stale: the host link is up, so the state shown is current.
+	if s := oneSession(t, svc); s.Stale || !s.Quiet || s.Health != protocol.HealthResponsive || len(s.Attention) != 0 || !s.LastContactAt.Equal(old) {
 		t.Fatalf("quiet session: %+v", s)
 	}
 	if err := svc.HostLost(ctx, "local", old); err != nil {
 		t.Fatal(err)
 	}
-	if s := oneSession(t, svc); !s.Stale || s.Health != protocol.HealthUnreachable || s.Closed || !slices.Contains(s.Attention, "unreachable") {
+	if s := oneSession(t, svc); !s.Stale || s.Quiet || s.Health != protocol.HealthUnreachable || s.Closed || !slices.Contains(s.Attention, "unreachable") {
 		t.Fatalf("lost link: %+v", s)
 	}
 	if err := svc.HostRestored(ctx, "local", link.Snapshot{Workers: []link.WorkerSnapshot{{SessionID: a.SessionID}}}, true); err != nil {

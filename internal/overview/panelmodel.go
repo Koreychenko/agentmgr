@@ -100,23 +100,25 @@ func BuildPanel(snap *protocol.Overview, st Status, failed bool, now time.Time) 
 	if snap == nil {
 		return v
 	}
-	var attention, active, quiet, idle []PanelCard
+	var attention, active, lost, idle []PanelCard
 	for _, s := range snap.Sessions {
 		c := panelCard(s, now)
 		switch {
 		case len(s.Attention) > 0:
 			attention = append(attention, c)
-		case !s.Closed && s.Run == protocol.RunRunning && s.Stale:
-			quiet = append(quiet, c)
-		case !s.Closed && s.Run == protocol.RunRunning:
+		case activeSession(s):
 			active = append(active, c)
+		case !s.Closed && s.Stale && (s.Run == protocol.RunRunning || s.Background != ""):
+			// Last known busy, but not observed now. (A manager marks a lost
+			// host link for attention; older managers also mark quiet as stale.)
+			lost = append(lost, c)
 		default:
 			idle = append(idle, c)
 		}
 	}
 	groups := []PanelGroup{{Title: "Needs attention", Attention: true, Cards: attention}, {Title: "Active", Cards: active}}
-	if len(quiet) > 0 {
-		groups = append(groups, PanelGroup{Title: "No recent contact", Cards: quiet})
+	if len(lost) > 0 {
+		groups = append(groups, PanelGroup{Title: "No recent contact", Cards: lost})
 	}
 	groups = append(groups, PanelGroup{Title: "Idle & finished", Cards: idle})
 	var counts []string
@@ -129,6 +131,30 @@ func BuildPanel(snap *protocol.Overview, st Status, failed bool, now time.Time) 
 	v.Counts = strings.Join(counts, " · ")
 	v.Empty = len(snap.Sessions) == 0
 	return v
+}
+
+// activeSession mirrors isActive in overview.js: a turn runs, or background
+// work the worker reliably reports runs across turns. Quiet is not stale: a
+// quiet session stays active while its host link is up.
+func activeSession(s protocol.OverviewSession) bool {
+	return !s.Closed && !s.Stale && (s.Run == protocol.RunRunning || s.Background == protocol.BackgroundRunning)
+}
+
+// backgroundBadge mirrors backgroundBadge in overview.js.
+func backgroundBadge(s protocol.OverviewSession) (PanelBadge, bool) {
+	switch s.Background {
+	case protocol.BackgroundRunning:
+		switch n := s.BackgroundTasks; {
+		case n == 1:
+			return PanelBadge{"Background · 1 task", "good"}, true
+		case n > 1:
+			return PanelBadge{fmt.Sprintf("Background · %d tasks", n), "good"}, true
+		}
+		return PanelBadge{"Background work", "good"}, true
+	case protocol.BackgroundUnknown:
+		return PanelBadge{"Background work unknown", "warn"}, true
+	}
+	return PanelBadge{}, false
 }
 
 func panelCard(s protocol.OverviewSession, now time.Time) PanelCard {
@@ -208,6 +234,10 @@ func panelActions(s protocol.OverviewSession) ([]PanelAction, string) {
 		return []PanelAction{take("Take control", false)}, "Resolve the open request first."
 	case s.Run == protocol.RunRunning || s.Run == protocol.RunStalled || s.Run == protocol.RunWaitingInput || s.Run == protocol.RunWaitingPermission:
 		return []PanelAction{take("Take control", false)}, "Available when this turn ends; it is never interrupted."
+	case s.Background == protocol.BackgroundRunning:
+		return []PanelAction{take("Take control", false)}, "Available when its background work ends; it is never interrupted."
+	case s.Background == protocol.BackgroundUnknown:
+		return []PanelAction{take("Take control", false)}, "Background work was started and its end is not confirmed."
 	case s.Health != protocol.HealthResponsive:
 		return nil, ""
 	}
@@ -269,6 +299,13 @@ func panelBadges(s protocol.OverviewSession) []PanelBadge {
 			tone = "warn"
 		}
 		badge(turn, tone)
+	}
+	// Work that outlives the turn, reported apart from the turn state.
+	if b, ok := backgroundBadge(s); ok {
+		out = append(out, b)
+	}
+	if s.Quiet && activeSession(s) {
+		badge("Quiet", "")
 	}
 	// More than one request can remain open even if the run state changes.
 	for _, kind := range []string{"input", "permission"} {

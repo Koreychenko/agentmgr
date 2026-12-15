@@ -90,6 +90,14 @@ CREATE TABLE IF NOT EXISTS session_usage (
 	session_id TEXT PRIMARY KEY,
 	usage      BLOB NOT NULL
 );
+-- The last background state a worker reported, for the generation that
+-- reported it; a session's other generations never inherit it.
+CREATE TABLE IF NOT EXISTS session_background (
+	session_id TEXT PRIMARY KEY,
+	generation INTEGER NOT NULL,
+	state      TEXT NOT NULL,
+	tasks      INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS host_cursors (
 	host     TEXT PRIMARY KEY,
 	instance TEXT NOT NULL,
@@ -463,6 +471,26 @@ func (t *Tx) SetUsage(sessionID string, usage []byte) error {
 	_, err := t.tx.Exec(`INSERT INTO session_usage (session_id, usage) VALUES (?,?)
 		ON CONFLICT(session_id) DO UPDATE SET usage=excluded.usage`, sessionID, usage)
 	return err
+}
+
+// SetBackground records the background state reported by worker generation
+// gen. A report of an older generation than the stored one is ignored.
+func (t *Tx) SetBackground(sessionID string, gen int64, p protocol.BackgroundPayload) error {
+	_, err := t.tx.Exec(`INSERT INTO session_background (session_id, generation, state, tasks) VALUES (?,?,?,?)
+		ON CONFLICT(session_id) DO UPDATE SET generation=excluded.generation, state=excluded.state, tasks=excluded.tasks
+		WHERE excluded.generation >= session_background.generation`, sessionID, gen, string(p.State), len(p.Tasks))
+	return err
+}
+
+// Background reads the background state that worker generation gen last
+// reported for a session: none if that generation reported nothing.
+func (s *Store) Background(ctx context.Context, sessionID string, gen int64) (protocol.Background, error) {
+	var state string
+	err := s.db.QueryRowContext(ctx, `SELECT state FROM session_background WHERE session_id=? AND generation=?`, sessionID, gen).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && state == "") {
+		return protocol.BackgroundNone, nil
+	}
+	return protocol.Background(state), err
 }
 
 // Usage reads the latest usage snapshot of a session (nil if none).

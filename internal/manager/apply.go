@@ -15,7 +15,7 @@ import (
 // Replayed host events (seq already applied for this supervisor instance) and
 // events from an older worker generation are ignored.
 func (s *Service) ApplyHostEvent(ctx context.Context, host, instance string, ev link.HostEvent) error {
-	appended := false
+	appended, background := false, false
 	err := s.st.InTx(ctx, func(tx *store.Tx) error {
 		fresh, err := tx.AdvanceHostCursor(host, instance, ev.HostSeq)
 		if err != nil || !fresh {
@@ -49,6 +49,22 @@ func (s *Service) ApplyHostEvent(ctx context.Context, host, instance string, ev 
 			if err := tx.SetUsage(ses.SessionID, ev.Payload); err != nil {
 				return err
 			}
+			return tx.SaveSession(ses)
+		}
+		if ev.Type == protocol.EvBackgroundChanged {
+			// Session state for the overview and handoff, not a journal event.
+			var p protocol.BackgroundPayload
+			if json.Unmarshal(ev.Payload, &p) != nil || p.State == "" {
+				p = protocol.BackgroundPayload{State: protocol.BackgroundUnknown}
+			}
+			gen := ev.Generation
+			if gen == 0 {
+				gen = ses.Generation
+			}
+			if err := tx.SetBackground(ses.SessionID, gen, p); err != nil {
+				return err
+			}
+			background = true
 			return tx.SaveSession(ses)
 		}
 		switch ev.Type {
@@ -141,7 +157,7 @@ func (s *Service) ApplyHostEvent(ctx context.Context, host, instance string, ev 
 		appended = err == nil
 		return err
 	})
-	if appended {
+	if appended || (background && err == nil) {
 		s.signal()
 	}
 	return err

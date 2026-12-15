@@ -21,8 +21,34 @@ func validatePublicTitle(title string) error {
 	return nil
 }
 
+// quietAfter is how long without a worker event makes a session quiet.
+const quietAfter = 2 * time.Minute
+
+// shownBackground decides what of a session's raw background report (that of
+// its current worker generation) may be shown. Background work is reported
+// only while the worker that reports it is observed: never for a closed
+// session, one without a worker (handoff) or whose worker is starting or
+// gone; with a lost host link, work last known to run becomes unknown.
+func shownBackground(b protocol.Background, closed bool, control protocol.Control, health protocol.Health) protocol.Background {
+	switch {
+	case closed || control != protocol.ControlWorker:
+		return ""
+	case health == protocol.HealthUnreachable:
+		if b.Active() {
+			return protocol.BackgroundUnknown
+		}
+		return ""
+	case health != protocol.HealthResponsive && health != protocol.HealthUnresponsive:
+		return ""
+	case b == protocol.BackgroundRunning || b == protocol.BackgroundUnknown:
+		return b
+	}
+	return ""
+}
+
 // Overview never polls workers, consumes events or advances a delivery cursor.
-// A quiet worker may still be busy or idle; age is not a health diagnosis.
+// A quiet worker may still be busy or idle; age is not a health diagnosis, and
+// quiet is not stale: only a lost host link makes a session's state stale.
 func (s *Service) Overview(ctx context.Context) (protocol.Overview, error) {
 	now := time.Now().UTC()
 	list, err := s.st.OverviewSessions(ctx, now.Add(-24*time.Hour))
@@ -37,7 +63,11 @@ func (s *Service) Overview(ctx context.Context) (protocol.Overview, error) {
 			if status, ok := h.(hostStatus); err != nil || (ok && !status.Status().Connected) {
 				v.Health = protocol.HealthUnreachable
 			}
-			v.Stale = v.Health == protocol.HealthUnreachable || (v.LastContactAt != nil && now.Sub(*v.LastContactAt) > 2*time.Minute)
+			v.Stale = v.Health == protocol.HealthUnreachable
+			v.Quiet = !v.Stale && v.LastContactAt != nil && now.Sub(*v.LastContactAt) > quietAfter
+		}
+		if v.Background = shownBackground(v.Background, v.Closed, v.Control, v.Health); v.Background != protocol.BackgroundRunning {
+			v.BackgroundTasks = 0
 		}
 		switch v.Health {
 		case protocol.HealthUnreachable, protocol.HealthUnresponsive, protocol.HealthCrashed:
@@ -56,7 +86,7 @@ func (s *Service) Overview(ctx context.Context) (protocol.Overview, error) {
 
 // overviewTiming tunes WatchOverview; tests shorten it per Service.
 type overviewTiming struct {
-	// recheck re-evaluates time-based fields (stale contact, host link
+	// recheck re-evaluates time-based fields (quiet contact, host link
 	// state) that can change without a notification.
 	recheck time.Duration
 	// heartbeat confirms an unchanged snapshot is still current.

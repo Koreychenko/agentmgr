@@ -90,8 +90,21 @@ connection drops, or nothing arrives for 45 seconds, the last snapshot stays
 visible and is marked stale until a fresh one arrives. A manager older than
 the stream is polled every 10 seconds instead; restart an upgraded manager
 for live updates. Last contact is a worker observation received by the manager, not a
-host heartbeat. Two minutes without an observation can simply mean a quiet
-worker. An unreachable host means process state is unknown, not a crash.
+host heartbeat. Two minutes without an observation mark a session **quiet**,
+which is not stale: while its host link is up, the state shown is current. A
+session is stale only when the manager has lost its host link; an unreachable
+host means process state is unknown, not a crash.
+
+A Claude worker's turn can end while work it started in the background
+(`run_in_background` shells, background subagents, monitors) goes on, and
+Claude Code may start a turn of its own when such a task ends. The page keeps
+such a session **Active** with a "Background" badge, from Claude Code's own
+level signal of live background tasks (`background_tasks_changed`), for as
+long as the worker process is observed. When it no longer is (host link lost,
+worker exited, handed off or replaced by a new worker), the work is shown as
+unknown or not at all, never as running. A command the agent detaches by
+itself (e.g. `nohup … &`) is not tracked. Taking manual control waits until
+background work has ended, as it waits for a turn.
 
 Add an optional `"public_title": "Check release notes"` to `start_session`
 or `send_message` for **that turn only**. Omit it for an untitled turn. Use

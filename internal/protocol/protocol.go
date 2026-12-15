@@ -91,6 +91,10 @@ const (
 	// EvUsageUpdated carries a Usage snapshot from a supervisor to the manager.
 	// The manager stores it on the session and does not journal it.
 	EvUsageUpdated EventType = "usage.updated"
+	// EvBackgroundChanged carries a BackgroundPayload from a supervisor to
+	// the manager whenever the worker's known background work changes. Like
+	// usage it is session state, not a journal event.
+	EvBackgroundChanged EventType = "background.changed"
 )
 
 // Event is the A2S envelope persisted by the manager and streamed to the receiver.
@@ -222,6 +226,43 @@ type Usage struct {
 	Models    []ModelUsage    `json:"models,omitempty"`
 	Subagents []SubagentUsage `json:"subagents,omitempty"`
 	UpdatedAt time.Time       `json:"updated_at"`
+}
+
+// Background says what is known about a worker's work that outlives its
+// turns (e.g. Claude Code's background shells and subagents). It is reported
+// only while the worker's own lifecycle signal for it is observed.
+type Background string
+
+const (
+	// BackgroundNone: the worker reliably reports no background work (also
+	// the state of every adapter that has no background work).
+	BackgroundNone Background = "none"
+	// BackgroundRunning: the worker reports live background tasks.
+	BackgroundRunning Background = "running"
+	// BackgroundUnknown: background work was started but cannot be followed
+	// reliably (e.g. a CLI without a level signal, or a lost host link).
+	BackgroundUnknown Background = "unknown"
+)
+
+// Active reports whether b may still be doing work.
+func (b Background) Active() bool { return b == BackgroundRunning || b == BackgroundUnknown }
+
+// BackgroundTask is one live background task of a worker, by its native task
+// and run IDs. It never carries the task's description or command.
+type BackgroundTask struct {
+	ID    string `json:"id"`
+	RunID string `json:"run_id,omitempty"`
+	Kind  string `json:"kind,omitempty"` // shell, subagent, monitor, workflow or other
+}
+
+// BackgroundPayload is the complete current background state of one worker
+// process; each one replaces the previous one.
+type BackgroundPayload struct {
+	State Background       `json:"state"`
+	Tasks []BackgroundTask `json:"tasks,omitempty"`
+	// Turn: the worker runs a turn that it started by itself, outside any
+	// controller turn (Claude Code does so when a background task ends).
+	Turn bool `json:"turn,omitempty"`
 }
 
 type TaskCompletedPayload struct {

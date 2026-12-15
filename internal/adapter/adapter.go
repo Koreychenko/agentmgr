@@ -32,6 +32,14 @@ const (
 	RunCancelled
 	TaskCompleted
 	UsageUpdated // Usage holds a fresh snapshot
+	// Background holds the worker process's complete current background
+	// state; it replaces the previous one. A process starts with none.
+	Background
+	// TurnStarted: the agent began a turn, whoever started it.
+	TurnStarted
+	// TurnExpected: something happened outside a turn that makes the agent
+	// start a turn of its own soon (a background task's end notification).
+	TurnExpected
 )
 
 // Reply answers a question or permission request raised by the worker.
@@ -59,6 +67,7 @@ type Event struct {
 	PermissionOptions []protocol.PermissionOption
 	NativeSessionID   string
 	Usage             *protocol.Usage
+	Background        *protocol.BackgroundPayload
 	// Respond delivers the controller's decision for Question/Permission events.
 	Respond func(Reply) error
 }
