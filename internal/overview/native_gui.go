@@ -84,7 +84,7 @@ func feedPanel(ctx context.Context, hub *Hub, push func(PanelView)) {
 
 var (
 	muted    = s.TextColor(s.Palette.TextMuted)
-	small    = s.Of(s.FontSize(11), muted)
+	small    = s.Of(s.FontSize(12), muted)
 	cardBase = s.Of(s.Padding(10), s.Gap(4), s.Radius(8), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
 		s.Background(s.Palette.Surface))
 	cardAlert = s.Of(cardBase, s.BorderColor(s.Palette.Danger))
@@ -94,7 +94,7 @@ var (
 		"warn": s.Of(s.TextColor(s.Hex("#87530c")), s.Background(s.Hex("#fff1d9"))),
 		"bad":  s.Of(s.TextColor(s.Hex("#963c26")), s.Background(s.Hex("#fcece6"))),
 	}
-	badgeBase = s.Of(s.FontSize(11), s.FontWeight(s.Semibold), s.PaddingX(6), s.PaddingY(2), s.Radius(5))
+	badgeBase = s.Of(s.FontSize(12), s.FontWeight(s.Semibold), s.PaddingX(6), s.PaddingY(2), s.Radius(5))
 )
 
 // panelView is the whole window: a header with the connection state, then a
@@ -121,8 +121,8 @@ func panelHeader(v PanelView, control bool) {
 			if control {
 				label = "agentmgr · local control"
 			}
-			ui.Text(label).Style(s.FontSize(11), s.FontWeight(s.Bold), s.TextColor(s.Hex("#2f8f6f")))
-			ui.Text("Sessions").Style(s.FontSize(20), s.FontWeight(s.Bold))
+			ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(s.Hex("#2f8f6f")))
+			ui.Text("Sessions").Style(s.FontSize(22), s.FontWeight(s.Bold))
 		})
 		ui.Column().Style(s.Gap(2)).Children(func() {
 			ui.Text(v.State).Style(badgeBase, tones[v.Tone])
@@ -132,10 +132,10 @@ func panelHeader(v PanelView, control bool) {
 		})
 	})
 	if v.Notice != "" {
-		ui.Text(v.Notice).Style(s.FontSize(12), s.Padding(8), s.Radius(6), tones["warn"])
+		ui.Text(v.Notice).Style(s.FontSize(13), s.Padding(8), s.Radius(6), tones["warn"])
 	}
 	if v.Counts != "" {
-		ui.Text(v.Counts).Style(s.FontSize(12), muted)
+		ui.Text(v.Counts).Style(s.FontSize(13), muted)
 	}
 }
 
@@ -148,7 +148,7 @@ func panelList(v PanelView, notes map[string]string, control bool, act func(kind
 			ui.Text("Waiting for the first snapshot…").Style(muted)
 		}
 		for _, g := range v.Groups {
-			title := ui.Text(g.Title+" · "+strconv.Itoa(len(g.Cards))).Style(s.FontSize(13), s.FontWeight(s.Bold), s.PaddingY(4))
+			title := ui.Text(g.Title+" · "+strconv.Itoa(len(g.Cards))).Style(s.FontSize(15), s.FontWeight(s.Bold), s.PaddingY(4))
 			if g.Attention {
 				title.Style(s.TextColor(s.Palette.Danger))
 			}
@@ -166,7 +166,7 @@ func panelCardView(c PanelCard, note string, control bool, act func(kind, id str
 	}
 	ui.Column().Style(style).Children(func() {
 		ui.Row().Style(s.Gap(6)).Children(func() {
-			ui.Text(c.Title).Style(s.Grow(1), s.Shrink(1), s.FontSize(13), s.FontWeight(s.Bold))
+			ui.Text(c.Title).Style(s.Grow(1), s.Shrink(1), s.FontSize(15), s.FontWeight(s.Bold))
 			ui.Text(c.ID).Style(small)
 		})
 		ui.Text(c.Meta).Style(small)
@@ -177,7 +177,7 @@ func panelCardView(c PanelCard, note string, control bool, act func(kind, id str
 		})
 		ui.Text(c.Contact).Style(small)
 		if c.Milestone != "" {
-			ui.Text("✓ " + c.Milestone).Style(s.FontSize(12))
+			ui.Text("✓ " + c.Milestone).Style(s.FontSize(13))
 			ui.Text(c.Source).Style(small)
 		}
 		if !control {

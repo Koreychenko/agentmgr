@@ -60,7 +60,7 @@ function sessionCard(s, now) {
   if (lost || s.stale) badge('Stale', 'warn');
   if (lost || (s.stale && !terminal)) badge(`Last turn state: ${turns[s.run]}`);
   else if (!s.closed || terminal) {
-    const tone = s.run === 'failed' ? 'bad' : s.run === 'running' ? 'good' : s.attention.length ? 'warn' : '';
+    const tone = s.run === 'failed' ? 'bad' : s.run === 'running' ? 'good' : !s.closed && s.attention.length ? 'warn' : '';
     badge(turns[s.run], tone);
   }
   // Work that outlives the turn, reported apart from the turn state.
@@ -86,7 +86,7 @@ function sessionCard(s, now) {
 function render(sessions, now) {
   const attention = [], active = [], lost = [], idle = [];
   for (const s of sessions) {
-    if (s.attention.length) attention.push(s);
+    if (!s.closed && s.attention.length) attention.push(s);
     else if (isActive(s)) active.push(s);
     // Last known busy, but not observed now. (A manager marks a lost host
     // link for attention; older managers also mark quiet as stale.)
