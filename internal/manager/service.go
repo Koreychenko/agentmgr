@@ -40,18 +40,24 @@ type Service struct {
 
 	mu     sync.Mutex
 	notify chan struct{}
+	// state is closed on any change that may alter the overview projection,
+	// including changes that append no journal event.
+	state          chan struct{}
+	overviewTiming overviewTiming
 }
 
 // New creates the service. Hosts are attached later with SetHosts.
 func New(st *store.Store, cfg config.Config, log *slog.Logger) *Service {
-	return &Service{st: st, cfg: cfg, log: log, hosts: map[string]HostLink{}, notify: make(chan struct{})}
+	return &Service{st: st, cfg: cfg, log: log, hosts: map[string]HostLink{}, notify: make(chan struct{}), state: make(chan struct{}),
+		overviewTiming: defaultOverviewTiming}
 }
 
 // SetHosts installs host links (called once at startup).
 func (s *Service) SetHosts(h map[string]HostLink) {
 	s.hmu.Lock()
-	defer s.hmu.Unlock()
 	s.hosts = h
+	s.hmu.Unlock()
+	s.stateChanged()
 }
 
 // AddHost attaches one more host link; false if the name is taken.
@@ -62,6 +68,7 @@ func (s *Service) AddHost(name string, h HostLink) bool {
 		return false
 	}
 	s.hosts[name] = h
+	defer s.stateChanged()
 	return true
 }
 
@@ -110,6 +117,24 @@ func (s *Service) signal() {
 	s.mu.Lock()
 	close(s.notify)
 	s.notify = make(chan struct{})
+	close(s.state)
+	s.state = make(chan struct{})
+	s.mu.Unlock()
+}
+
+// OverviewChanged returns a channel closed on the next change that may alter
+// Overview: an appended event, a new turn, or a host link state change.
+func (s *Service) OverviewChanged() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state
+}
+
+// stateChanged wakes overview watchers without waking journal readers.
+func (s *Service) stateChanged() {
+	s.mu.Lock()
+	close(s.state)
+	s.state = make(chan struct{})
 	s.mu.Unlock()
 }
 
@@ -292,6 +317,9 @@ func (s *Service) SendMessage(ctx context.Context, req protocol.SendMessageReque
 			}
 			return tx.InsertRun(store.Run{RunID: runID, SessionID: ses.SessionID, State: protocol.RunRunning}, req.PublicTitle)
 		})
+		if err == nil {
+			s.stateChanged() // a new turn and title, before the worker reports run.started
+		}
 		return protocol.SendMessageResponse{RunID: runID}, err
 	})
 }

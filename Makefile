@@ -3,7 +3,7 @@ GOARCH   ?= amd64
 VERSION  ?= $(shell git describe --always --dirty 2>/dev/null || echo dev)
 LDFLAGS  := -s -w -X main.version=$(VERSION)
 
-.PHONY: build build-remote test lint install-local install-remote
+.PHONY: build build-remote build-gui build-gui-all test lint install-local install-remote
 
 build:
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/agentmgr
@@ -12,6 +12,21 @@ build:
 build-remote:
 	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go build -ldflags "$(LDFLAGS)" -o $(BIN)-linux-$(GOARCH) ./cmd/agentmgr
 
+# Optional: the same agentmgr plus `agentmgr overview --ui`, a read-only
+# native window (MyGo native UI). Still CGO_ENABLED=0, but on Linux the result
+# is dynamically linked to glibc and loads GTK 4.14+ at runtime, so remote
+# hosts keep using build-remote. Windows and macOS builds are viewers only.
+GUI_PLATFORMS ?= linux/amd64 windows/amd64 darwin/arm64 darwin/amd64
+
+build-gui:
+	CGO_ENABLED=0 go build -tags gui -ldflags "$(LDFLAGS)" -o $(BIN)-gui ./cmd/agentmgr
+
+build-gui-all:
+	@for p in $(GUI_PLATFORMS); do os=$${p%/*}; arch=$${p#*/}; ext=; [ $$os = windows ] && ext=.exe; \
+	  echo "$(BIN)-gui-$$os-$$arch$$ext"; \
+	  CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -tags gui -ldflags "$(LDFLAGS)" -o $(BIN)-gui-$$os-$$arch$$ext ./cmd/agentmgr || exit 1; \
+	done
+
 test:
 	go test -race ./...
 	cd receiver && bun test
@@ -19,6 +34,7 @@ test:
 lint:
 	test -z "$$(gofmt -l .)"
 	go vet ./...
+	go vet -tags gui ./internal/overview ./cmd/agentmgr
 
 # Local: the agentmgr binary and the manager (+ embedded local supervisor) as a
 # user service. Controller sessions are then started with `agentmgr omp`,

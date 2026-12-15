@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/koreychenko/agentmgr/internal/protocol"
 )
@@ -192,6 +193,70 @@ func (c *Client) Stream(ctx context.Context, after int64, fn func(protocol.Event
 				}
 				data = data[:0]
 			}
+		case strings.HasPrefix(line, "data:"):
+			data = append(data, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	return io.ErrUnexpectedEOF
+}
+
+// OverviewStream follows the sanitized overview stream. Every payload is
+// decoded into protocol.Overview, so fields outside that contract are dropped.
+// It returns when the stream ends (io.ErrUnexpectedEOF), ctx is done or a
+// callback fails.
+func (c *Client) OverviewStream(ctx context.Context, snapshot func(protocol.Overview) error, heartbeat func(time.Time) error) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://agentmgr/v1/overview/stream", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return protocol.Errorf(ErrManagerUnavailable, "agentmgr manager is not reachable: %v", err)
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed:
+		return protocol.ErrOverviewStreamUnsupported
+	case resp.StatusCode != http.StatusOK:
+		return fmt.Errorf("overview stream: manager returned %s", resp.Status)
+	}
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 64<<10), 8<<20)
+	var event string
+	var data []string
+	for sc.Scan() {
+		line := sc.Text()
+		switch {
+		case line == "":
+			body := []byte(strings.Join(data, "\n"))
+			switch event {
+			case "snapshot":
+				var v protocol.Overview
+				if err := json.Unmarshal(body, &v); err != nil {
+					return fmt.Errorf("overview stream: bad snapshot: %w", err)
+				}
+				if v.Sessions == nil {
+					v.Sessions = []protocol.OverviewSession{}
+				}
+				if err := snapshot(v); err != nil {
+					return err
+				}
+			case "heartbeat":
+				var hb struct {
+					At time.Time `json:"at"`
+				}
+				_ = json.Unmarshal(body, &hb)
+				if err := heartbeat(hb.At); err != nil {
+					return err
+				}
+			}
+			event, data = "", data[:0]
+		case strings.HasPrefix(line, "event:"):
+			event = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
 		case strings.HasPrefix(line, "data:"):
 			data = append(data, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
 		}

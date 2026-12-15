@@ -20,7 +20,7 @@ func TestReadOnlyBoundary(t *testing.T) {
 			t.Error("unbounded socket call")
 		}
 		return protocol.Overview{SnapshotAt: time.Now(), Sessions: []protocol.OverviewSession{}}, nil
-	})
+	}, NewHub())
 	request := func(host, method, path string, want int) {
 		t.Helper()
 		r := httptest.NewRequest(method, path, nil)
@@ -41,7 +41,7 @@ func TestReadOnlyBoundary(t *testing.T) {
 	}
 	for _, path := range []string{"/v1/sessions", "/v1/snapshot", "/v1/stream", "/v1/events", "/v1/ack", "/v1/hosts/reload",
 		"/v1/messages", "/v1/answers", "/v1/permissions", "/v1/interrupts", "/v1/closures", "/v1/runs/r/result", "/v1/overview",
-		"/api/overview?all=1", "/api/overview/", "/api/%6fverview", "//api/overview", "/api/../v1/events", "http://agentmgr/api/overview"} {
+		"/api/overview?all=1", "/api/overview/", "/api/overview/stream?after=0", "/api/overview/stream/", "/v1/overview/stream", "/api/%6fverview", "//api/overview", "/api/../v1/events", "http://agentmgr/api/overview"} {
 		request("localhost:8787", "GET", path, 404)
 		request("localhost:8787", "POST", path, 405)
 	}
@@ -57,7 +57,7 @@ func TestReadOnlyBoundary(t *testing.T) {
 func TestManagerErrorIsPrivate(t *testing.T) {
 	h := handler("", func(context.Context) (protocol.Overview, error) {
 		return protocol.Overview{}, errors.New("dial unix /private/manager.sock")
-	})
+	}, NewHub())
 	r := httptest.NewRequest(http.MethodGet, "/api/overview", nil)
 	r.Host = "127.0.0.1"
 	w := httptest.NewRecorder()

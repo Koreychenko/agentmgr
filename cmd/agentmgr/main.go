@@ -1,3 +1,5 @@
+//go:build linux
+
 // Command agentmgr is the agent manager: a manager daemon with an embedded
 // local supervisor, a standalone supervisor for remote hosts, the MCP server
 // for the controlling OMP session, and the worker-tools MCP server.
@@ -32,7 +34,6 @@ import (
 	"github.com/koreychenko/agentmgr/internal/config"
 	"github.com/koreychenko/agentmgr/internal/manager"
 	"github.com/koreychenko/agentmgr/internal/mcpserver"
-	"github.com/koreychenko/agentmgr/internal/overview"
 	"github.com/koreychenko/agentmgr/internal/protocol"
 	"github.com/koreychenko/agentmgr/internal/store"
 	"github.com/koreychenko/agentmgr/internal/supervisor"
@@ -59,6 +60,7 @@ commands:
   host add|remove|list  manage remote worker hosts (ssh)
   status              print sessions known to the manager
   overview            serve a read-only session overview on 127.0.0.1
+  overview --ui       open the read-only overview in a native window (gui builds)
   version             print the version
 `
 
@@ -175,17 +177,7 @@ func run(ctx context.Context, cmd string, args []string) error {
 	case "host":
 		return hostCmd(ctx, config.DefaultPath(), args)
 	case "overview":
-		port := fs.Int("port", 8787, "localhost HTTP port")
-		serveHost := fs.String("serve-host", "", "also accept this exact HTTPS hostname from a private reverse proxy")
-		_ = fs.Parse(args)
-		if fs.NArg() != 0 {
-			return errors.New("usage: agentmgr overview [-config path] [-port number] [-serve-host hostname]")
-		}
-		cfg, err := config.Load(*cfgPath)
-		if err != nil {
-			return err
-		}
-		return overview.Serve(ctx, *port, *serveHost, manager.NewClient(cfg.ManagerSocket).Overview)
+		return overviewCmd(ctx, fs, cfgPath, args, false)
 	case "status":
 		_ = fs.Parse(args)
 		cfg, err := config.Load(*cfgPath)

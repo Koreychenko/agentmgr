@@ -23,7 +23,7 @@ agentmgr serve (SQLite)
 
 ## Installation
 
-You need Linux with `systemd --user`, Go 1.26 and at least one agent (`omp`, `claude`, `codex`, `cline`, `hermes` or `opencode`) on your `PATH`. Cline and Hermes [can only run as workers](docs/acp-workers.md). OpenCode support targets OpenCode 2.x and was tested with 2.5.1; OpenCode 1.x is not supported.
+You need Linux with `systemd --user`, Go 1.27.3 (an older `go` downloads it automatically with the default `GOTOOLCHAIN=auto`) and at least one agent (`omp`, `claude`, `codex`, `cline`, `hermes` or `opencode`) on your `PATH`. Cline and Hermes [can only run as workers](docs/acp-workers.md). OpenCode support targets OpenCode 2.x and was tested with 2.5.1; OpenCode 1.x is not supported.
 
 ```bash
 make install-local
@@ -83,10 +83,13 @@ the page does not restart the manager or its workers.
 
 The page covers **one manager**, including workers on its SSH hosts. It shows
 open sessions and those closed in the last 24 hours, with requests, stalls,
-failures and connection problems first. It fetches `/api/overview` every
-10 seconds while visible. On a connection error, any previous snapshot stays
-visible and is marked stale. A snapshot over 30 seconds old is also marked
-stale. Last contact is a worker observation received by the manager, not a
+failures and connection problems first. It follows `/api/overview/stream`
+(server-sent events): the manager pushes a new snapshot as soon as a session
+changes and confirms an unchanged one at least every 15 seconds. When the
+connection drops, or nothing arrives for 45 seconds, the last snapshot stays
+visible and is marked stale until a fresh one arrives. A manager older than
+the stream is polled every 10 seconds instead; restart an upgraded manager
+for live updates. Last contact is a worker observation received by the manager, not a
 host heartbeat. Two minutes without an observation can simply mean a quiet
 worker. An unreachable host means process state is unknown, not a crash.
 
@@ -102,8 +105,8 @@ are fixed labels with a source and time, not the underlying messages.
 A completed turn alone says nothing about whether the task is done.
 
 **Access:** The listener has no login. Other users on the same machine can
-read it. Only the page, its two assets and the read-only overview JSON are
-served. The manager's Unix socket is privileged; **never proxy that socket**
+read it. Only the page, its two assets, the read-only overview JSON and its
+event stream are served. The manager's Unix socket is privileged; **never proxy that socket**
 or publish the listener to the Internet.
 
 For phone access, you can optionally use your own private
@@ -121,6 +124,53 @@ Open the private HTTPS URL printed by Serve on your phone. `-serve-host`
 accepts that extra Host header; it does not change the bind address or
 authenticate viewers. Use a dedicated Serve root, not a path prefix or
 public Funnel. You manage Serve independently; agentmgr does not set it up.
+
+### Native window
+
+`agentmgr overview --ui` shows the same overview in an ordinary, movable
+desktop window: the connection state and a scrollable, read-only session
+list, with no controls. Close the window or press Ctrl-C to stop it. It opens
+no port: it follows the local manager directly, so you don't need a running
+web overview. `-config` selects the manager as for `serve`.
+
+The window is optional and not in the default build. `make build` and
+`make build-remote` stay static and headless; their `--ui` prints how to get
+the window. Build it with Go only (no cgo, no C toolchain):
+
+```sh
+make build-gui        # bin/agentmgr-gui for this machine
+make build-gui-all    # bin/agentmgr-gui-{linux-amd64,windows-amd64.exe,darwin-arm64,darwin-amd64}
+bin/agentmgr-gui overview --ui
+```
+
+It is drawn with [MyGo](https://mygo.run)'s native UI (v1.0.0-beta.13), not a
+browser or web view. What each system needs at runtime:
+
+- **Linux:** an X11 or Wayland session with GTK 4.14 or later (on Ubuntu 24.04,
+  the `libgtk-4-1` package of a desktop install). The binary is dynamically
+  linked to glibc and loads GTK, X11 and, if present, Vulkan when the window
+  opens. That is why it is a separate build: never install it on a remote
+  host. Without a display it fails with `cannot open display`.
+- **Windows 10/11 and macOS 13+:** nothing extra. These builds are viewers
+  only, because the manager and workers run on Linux. They follow a manager's
+  web overview over a private tunnel instead of its socket:
+
+  ```sh
+  # On the manager machine:
+  agentmgr overview
+  # On the Windows or macOS machine, in one terminal:
+  ssh -N -L 8787:127.0.0.1:8787 workstation
+  # and in another:
+  agentmgr overview --ui -url http://127.0.0.1:8787
+  ```
+
+  Your private Tailscale Serve URL works for `-url` too. `-url` also works on
+  Linux. The Windows and macOS builds are cross-compiled and have not yet been
+  run on those systems.
+
+MyGo writes a crash log, and remembers the window's size and position, under
+your configuration directory in `agentmgr-overview` (on macOS, logs go to
+`~/Library/Logs/agentmgr-overview`).
 
 ## Controller session
 

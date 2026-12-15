@@ -48,6 +48,7 @@ func NewHandler(svc *Service, log *slog.Logger) http.Handler {
 		v, err := svc.Overview(r.Context())
 		h.reply(w, v, err)
 	})
+	mux.HandleFunc("GET /v1/overview/stream", h.overviewStream)
 	mux.HandleFunc("GET /v1/snapshot", func(w http.ResponseWriter, r *http.Request) {
 		v, err := svc.Snapshot(r.Context())
 		h.reply(w, v, err)
@@ -204,4 +205,35 @@ func writeSSE(w http.ResponseWriter, e protocol.Event, withID bool) {
 		_, _ = fmt.Fprintf(w, "id: %d\n", e.Sequence)
 	}
 	_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", e.Type, b)
+}
+
+// overviewStream serves the sanitized overview as SSE: a "snapshot" event
+// first and on every change, and a "heartbeat" event while idle. It never
+// reads or acknowledges the journal, so it cannot move the controller cursor.
+func (h *api) overviewStream(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+	err := h.svc.WatchOverview(r.Context(), func(v protocol.Overview) error {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(w, "event: snapshot\ndata: %s\n\n", b)
+		flusher.Flush()
+		return err
+	}, func(at time.Time) error {
+		_, err := fmt.Fprintf(w, "event: heartbeat\ndata: {\"at\":%q}\n\n", at.Format(time.RFC3339Nano))
+		flusher.Flush()
+		return err
+	})
+	if err != nil && r.Context().Err() == nil {
+		h.log.Warn("overview stream ended", "err", err)
+	}
 }

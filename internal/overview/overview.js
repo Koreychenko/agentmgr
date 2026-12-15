@@ -88,51 +88,64 @@ function render(sessions, now) {
   $('sections').replaceChildren(sections);
 }
 
-let lastSnapshot = null;
-let timer, pending;
-function connection(error) {
-  const stale = lastSnapshot && (error || Date.now() - lastSnapshot > 30000);
-  $('status').textContent = error ? 'Disconnected' : stale ? 'Stale snapshot' : 'Connected';
-  $('connection').className = error || stale ? 'offline' : 'live';
-  $('snapshot').textContent = lastSnapshot ? `As of ${clock.format(lastSnapshot)}` : '';
-  $('notice').hidden = !error && !stale;
-  $('notice').textContent = error && !lastSnapshot ? 'Cannot reach the manager. Retrying automatically.' :
-    stale ? `Stale data from ${dateTime.format(lastSnapshot)}. Session states may have changed.` : '';
+// Live updates arrive over /api/overview/stream: a "snapshot" event on every
+// change and a "status" event on connection changes and at least every 15 s.
+// A snapshot stays on screen when the connection drops but is marked stale
+// until a fresh one arrives.
+let snapshot = null, status = null, received = 0, base = NaN, source = null;
+const SILENCE = 45000;
+
+// Server time estimate, so relative ages don't depend on the viewer's clock.
+// base is the server time of the newest event: a snapshot's snapshot_at or a
+// status's confirmed_at.
+function serverNow() {
+  return Number.isFinite(base) ? base + (performance.now() - received) : Date.now();
 }
 
-async function refresh() {
-  if (document.hidden || pending) return;
-  const request = new AbortController();
-  pending = request;
-  const timeout = setTimeout(() => request.abort(), 8000);
-  try {
-    const response = await fetch('/api/overview', {cache: 'no-store', signal: request.signal});
-    if (!response.ok) throw new Error();
-    const data = await response.json();
-    const time = Date.parse(data.snapshot_at);
-    if (!Number.isFinite(time)) throw new Error();
-    if (pending !== request) return;
-    render(data.sessions, time);
-    lastSnapshot = time;
-    connection(false);
-  } catch {
-    if (pending === request) connection(true);
-  } finally {
-    clearTimeout(timeout);
-    if (pending === request) {
-      pending = null;
-      if (!document.hidden) timer = setTimeout(refresh, 10000);
-    }
-  }
+function connection() {
+  const silent = performance.now() - received > SILENCE;
+  const current = snapshot && status?.connected && !silent;
+  const confirmed = Date.parse(status?.confirmed_at || snapshot?.snapshot_at);
+  const polling = current && !status.live;
+  $('status').textContent = current ? (polling ? 'Polling' : 'Live') : snapshot ? 'Stale snapshot' : 'Connecting';
+  $('connection').className = current ? 'live' : 'offline';
+  $('snapshot').textContent = Number.isFinite(confirmed) ? `As of ${clock.format(confirmed)}` : '';
+  const notice = !snapshot ? (status && !status.connected ? 'Cannot reach the manager. Retrying automatically.' : '') :
+    !current ? `Stale data from ${dateTime.format(confirmed)}. Session states may have changed.` :
+    polling ? 'This manager predates live updates and is polled every 10 seconds.' : '';
+  $('notice').hidden = !notice;
+  $('notice').textContent = notice;
 }
 
-document.addEventListener('visibilitychange', () => {
-  clearTimeout(timer);
-  pending?.abort();
-  pending = null;
-  if (!document.hidden) {
-    if (lastSnapshot && Date.now() - lastSnapshot > 30000) connection(false);
-    refresh();
-  }
-});
-refresh();
+function connect() {
+  source = new EventSource('/api/overview/stream');
+  source.addEventListener('snapshot', e => {
+    let data;
+    try { data = JSON.parse(e.data); } catch { return; }
+    if (!Array.isArray(data.sessions) || !Number.isFinite(Date.parse(data.snapshot_at))) return;
+    snapshot = data;
+    base = Date.parse(data.snapshot_at);
+    received = performance.now();
+    render(data.sessions, serverNow());
+    connection();
+  });
+  source.addEventListener('status', e => {
+    try { status = JSON.parse(e.data); } catch { return; }
+    const confirmed = Date.parse(status.confirmed_at);
+    if (Number.isFinite(confirmed)) base = confirmed;
+    received = performance.now();
+    connection();
+  });
+  source.onerror = () => {
+    status = {...status, connected: false};
+    connection();
+    // The browser retries by itself unless the response was an HTTP error.
+    if (source.readyState === EventSource.CLOSED) setTimeout(connect, 5000);
+  };
+}
+
+setInterval(() => {
+  connection();
+  if (snapshot) render(snapshot.sessions, serverNow());
+}, 15000);
+connect();

@@ -1,6 +1,13 @@
 package protocol
 
-import "time"
+import (
+	"errors"
+	"reflect"
+	"time"
+)
+
+// ErrOverviewStreamUnsupported means the manager predates /v1/overview/stream.
+var ErrOverviewStreamUnsupported = errors.New("manager does not support the overview stream; upgrade and restart it for live updates")
 
 // Overview is a read-only projection of one manager. It must not embed the
 // controller's session, event, host or request types: those carry private data.
@@ -30,4 +37,27 @@ type OverviewMilestone struct {
 	Source string    `json:"source"`
 	Text   string    `json:"text"`
 	At     time.Time `json:"at"`
+}
+
+// contactSlack is how far last_contact_at may move before it alone is worth
+// a new snapshot; viewers show it with minute precision.
+const contactSlack = 30 * time.Second
+
+// SameOverview reports whether b shows nothing new compared with a.
+func SameOverview(a, b Overview) bool {
+	if len(a.Sessions) != len(b.Sessions) {
+		return false
+	}
+	for i := range a.Sessions {
+		x, y := a.Sessions[i], b.Sessions[i]
+		if (x.LastContactAt == nil) != (y.LastContactAt == nil) ||
+			(x.LastContactAt != nil && y.LastContactAt.Sub(*x.LastContactAt).Abs() >= contactSlack) {
+			return false
+		}
+		x.LastContactAt, y.LastContactAt = nil, nil
+		if !reflect.DeepEqual(x, y) {
+			return false
+		}
+	}
+	return true
 }

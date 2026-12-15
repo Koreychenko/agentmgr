@@ -1,5 +1,6 @@
-// Package overview serves a read-only page. Its only manager capability is a
-// typed snapshot function: no HTTP request is forwarded to the Unix socket.
+// Package overview serves a read-only page and the native panel. Its only
+// manager capability is a typed, sanitized snapshot Source: no HTTP request is
+// ever forwarded to the Unix socket.
 package overview
 
 import (
@@ -7,6 +8,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"regexp"
@@ -32,7 +34,7 @@ var hostname = regexp.MustCompile(`(?i)^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[
 
 // Serve binds only to IPv4 loopback. serveHost allows a proxy to preserve its
 // external Host header; it never changes the listen address.
-func Serve(ctx context.Context, port int, serveHost string, snapshot snapshotFunc) error {
+func Serve(ctx context.Context, port int, serveHost string, src Source) error {
 	if port < 1 || port > 65535 {
 		return errors.New("overview port must be between 1 and 65535")
 	}
@@ -43,8 +45,12 @@ func Serve(ctx context.Context, port int, serveHost string, snapshot snapshotFun
 	if err != nil {
 		return err
 	}
+	hub := NewHub()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go hub.Run(ctx, src)
 	srv := &http.Server{
-		Handler: handler(serveHost, snapshot), BaseContext: func(net.Listener) context.Context { return ctx },
+		Handler: handler(serveHost, src.Overview, hub), BaseContext: func(net.Listener) context.Context { return ctx },
 		DisableGeneralOptionsHandler: true,
 		ReadTimeout:                  5 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second,
 	}
@@ -56,10 +62,12 @@ func Serve(ctx context.Context, port int, serveHost string, snapshot snapshotFun
 	return nil
 }
 
-func handler(serveHost string, snapshot snapshotFunc) http.Handler {
+func handler(serveHost string, snapshot snapshotFunc, hub *Hub) http.Handler {
 	// The manager serializes database access. Don't queue an unbounded
 	// number of socket calls behind it if a client floods this listener.
 	pending := make(chan struct{}, 4)
+	// Streams share one manager subscription; only bound open connections.
+	streams := make(chan struct{}, 16)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Cache-Control", "no-store")
@@ -109,8 +117,42 @@ func handler(serveHost string, snapshot snapshotFunc) http.Handler {
 			}
 			h.Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(v)
+		case "/api/overview/stream":
+			select {
+			case streams <- struct{}{}:
+				defer func() { <-streams }()
+			default:
+				http.Error(w, "Too many viewers", http.StatusServiceUnavailable)
+				return
+			}
+			rc := http.NewResponseController(w)
+			h.Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			deadline := func() error { return rc.SetWriteDeadline(time.Now().Add(10 * time.Second)) }
+			_ = deadline()
+			_, _ = fmt.Fprint(w, "retry: 2000\n\n")
+			_ = hub.WriteStream(r.Context(), deadlineWriter{w, deadline}, func() error {
+				if err := rc.Flush(); err != nil {
+					return err
+				}
+				return deadline()
+			})
 		default:
 			http.NotFound(w, r)
 		}
 	})
+}
+
+// deadlineWriter extends the write deadline before each write, so one slow
+// viewer cannot hold a stream open forever but an idle one is not cut off.
+type deadlineWriter struct {
+	w        http.ResponseWriter
+	deadline func() error
+}
+
+func (d deadlineWriter) Write(p []byte) (int, error) {
+	if err := d.deadline(); err != nil {
+		return 0, err
+	}
+	return d.w.Write(p)
 }

@@ -142,6 +142,7 @@ func (h *HostConn) watchLoss(ctx context.Context) {
 		c, since := h.conn, h.lastSeen
 		h.mu.Unlock()
 		if report {
+			h.svc.stateChanged()
 			h.log.Warn("host unreachable", "silent", silent.Round(time.Second))
 			if c != nil {
 				_ = c.Close() // force reconnect
@@ -212,10 +213,12 @@ func (h *HostConn) session(ctx context.Context) error {
 	h.mu.Lock()
 	h.conn = conn
 	h.mu.Unlock()
+	h.svc.stateChanged()
 	defer func() {
 		h.mu.Lock()
 		h.conn = nil
 		h.mu.Unlock()
+		h.svc.stateChanged()
 	}()
 
 	var snap link.Snapshot
@@ -285,6 +288,7 @@ func (h *HostConn) session(ctx context.Context) error {
 	h.mu.Lock()
 	h.lost = false
 	h.mu.Unlock()
+	h.svc.stateChanged()
 	if err := h.svc.HostRestored(ctx, h.name, snap, sameInstance); err != nil {
 		h.log.Error("reconcile host", "err", err)
 	}

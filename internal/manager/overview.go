@@ -50,3 +50,62 @@ func (s *Service) Overview(ctx context.Context) (protocol.Overview, error) {
 	}
 	return protocol.Overview{SnapshotAt: now, Sessions: list}, nil
 }
+
+// overviewTiming tunes WatchOverview; tests shorten it per Service.
+type overviewTiming struct {
+	// recheck re-evaluates time-based fields (stale contact, host link
+	// state) that can change without a notification.
+	recheck time.Duration
+	// heartbeat confirms an unchanged snapshot is still current.
+	heartbeat time.Duration
+	// coalesce bounds recomputation during bursts of noisy events.
+	coalesce time.Duration
+}
+
+var defaultOverviewTiming = overviewTiming{recheck: 5 * time.Second, heartbeat: 15 * time.Second, coalesce: 100 * time.Millisecond}
+
+// WatchOverview calls snapshot with the current overview, then again whenever
+// it changes, and heartbeat when nothing changed for a heartbeat interval. The
+// change channel is taken before each read, so no change can fall between a
+// read and the wait. Snapshots that differ only in snapshot_at or a slightly
+// newer last_contact_at are not repeated. It returns when ctx ends or a
+// callback fails.
+func (s *Service) WatchOverview(ctx context.Context, snapshot func(protocol.Overview) error, heartbeat func(time.Time) error) error {
+	tm := s.overviewTiming
+	recheck := time.NewTicker(tm.recheck)
+	defer recheck.Stop()
+	beat := time.NewTimer(tm.heartbeat)
+	defer beat.Stop()
+	var last *protocol.Overview
+	for {
+		changed := s.OverviewChanged()
+		v, err := s.Overview(ctx)
+		if err != nil {
+			return err
+		}
+		if last == nil || !protocol.SameOverview(*last, v) {
+			if err := snapshot(v); err != nil {
+				return err
+			}
+			last = &v
+			beat.Reset(tm.heartbeat)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+			// Let a burst of events land before reading again.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(tm.coalesce):
+			}
+		case <-recheck.C:
+		case <-beat.C:
+			if err := heartbeat(time.Now().UTC()); err != nil {
+				return err
+			}
+			beat.Reset(tm.heartbeat)
+		}
+	}
+}
