@@ -186,6 +186,29 @@ MyGo writes a crash log, and remembers the window's size and position, under
 your configuration directory in `agentmgr-overview` (on macOS, logs go to
 `~/Library/Logs/agentmgr-overview`).
 
+### Dismissing sessions
+
+In the same local window, a card that is not active has a **✕** to remove it
+from the session list. Web viewers, `-url` windows and the overview stream
+stay read-only.
+
+- On an open, idle worker session the button reads **Close ✕**: agentmgr
+  asks the owning supervisor to stop the worker (it refuses if a turn,
+  question, permission or background work started in the meantime) and the
+  card stays until the worker's exit is confirmed (up to two close grace
+  periods). If the exit is not confirmed, the card stays and says so.
+- A closed session (exited or crashed) is removed once its supervisor,
+  asked at that moment, confirms that no worker runs for it.
+- Nothing is removed while its host is unreachable or no longer configured:
+  a lost link is never taken as proof that a worker exited. Active sessions,
+  running turns, open questions or permissions, background work and sessions
+  under manual control or in a handoff have no ✕.
+
+Dismissal is stored by the manager and survives restarts and reloads. It
+only hides the card: the session, its runs and events (`list_sessions`,
+`get_session`, the controller's journal) and the agent's native transcript
+are kept.
+
 ### Manual takeover
 
 Take over an idle worker session in the agent's own interactive CLI, type

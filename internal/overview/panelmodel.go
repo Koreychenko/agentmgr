@@ -42,6 +42,9 @@ type PanelCard struct {
 	// when it follows the local manager (never for a remote viewer).
 	Actions []PanelAction
 	Hint    string // why taking control is not possible right now
+	// Dismiss is the ✕ that removes the card (local panel only), nil when
+	// the session cannot be dismissed at all. The manager decides again.
+	Dismiss *PanelAction
 }
 
 // PanelAction is one manual-takeover button.
@@ -166,6 +169,7 @@ func panelCard(s protocol.OverviewSession, now time.Time) PanelCard {
 	id := []rune(s.SessionID)
 	c.ID = "…" + string(id[max(0, len(id)-8):])
 	c.Actions, c.Hint = panelActions(s)
+	c.Dismiss = panelDismiss(s)
 	if m := s.Milestone; m != nil && m.RunID != "" && m.RunID == s.RunID {
 		c.Milestone = m.Text
 		c.Source = m.Source + " · " + m.At.Local().Format("02 Jan 15:04")
@@ -192,6 +196,34 @@ var controlBadges = map[protocol.Control]PanelBadge{
 	protocol.ControlReleasing: {"Releasing worker", "warn"}, protocol.ControlParked: {"Taken over · no process", "warn"},
 	protocol.ControlLaunching: {"Opening terminal", "warn"}, protocol.ControlManual: {"Manual control", "warn"},
 	protocol.ControlReturning: {"Returning to worker", "warn"}, protocol.ControlUncertain: {"Ownership uncertain", "bad"},
+}
+
+// panelDismiss decides the ✕ of a card. Active sessions, sessions under
+// manual control or in a handoff, and open turns, requests or background work
+// get none; a lost host or a worker that is not responsive gets a disabled
+// one, because their exit cannot be confirmed. On an open idle session the ✕
+// first closes its worker.
+func panelDismiss(s protocol.OverviewSession) *PanelAction {
+	label := "✕"
+	if !s.Closed {
+		label = "Close ✕"
+	}
+	busy := s.Run == protocol.RunRunning || s.Run == protocol.RunStalled || s.Run == protocol.RunWaitingInput || s.Run == protocol.RunWaitingPermission
+	open := false
+	for _, a := range s.Attention {
+		open = open || a == "input" || a == "permission"
+	}
+	switch {
+	case activeSession(s) || s.Control != protocol.ControlWorker:
+		return nil
+	case !s.Closed && (busy || open || s.Background.Active()):
+		return nil
+	case s.Stale || s.Health == protocol.HealthUnreachable:
+		return &PanelAction{"dismiss", label, false}
+	case !s.Closed && s.Health != protocol.HealthResponsive:
+		return &PanelAction{"dismiss", label, false}
+	}
+	return &PanelAction{"dismiss", label, true}
 }
 
 // panelActions decides the takeover buttons from the sanitized overview.

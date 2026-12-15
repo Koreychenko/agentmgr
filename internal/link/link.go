@@ -38,6 +38,7 @@ const (
 
 	// Session handoff (manager → supervisor).
 	OpRelease       = "handoff_release" // stop an idle worker for a handoff
+	OpCloseIdle     = "close_idle"      // stop an idle worker; refused while it works
 	OpHandoffExpect = "handoff_expect"  // authorize one terminal launch
 	OpHandoffStatus = "handoff_status"  // what owns a native session on this host
 	OpHandoffRevoke = "handoff_revoke"  // withdraw an unused launch authorization

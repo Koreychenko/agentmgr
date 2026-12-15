@@ -19,6 +19,9 @@ type Control interface {
 	TakeControl(ctx context.Context, sessionID string) (protocol.HandoffResponse, error)
 	ReturnControl(ctx context.Context, sessionID string) (protocol.HandoffResponse, error)
 	CheckControl(ctx context.Context, sessionID string) (protocol.HandoffResponse, error)
+	// DismissSession removes a card: it closes an idle worker and waits for
+	// its confirmed exit, or confirms a closed session has no worker.
+	DismissSession(ctx context.Context, sessionID string) (protocol.DismissResponse, error)
 }
 
 // terminals are system terminals the panel can open, in order of
@@ -166,6 +169,12 @@ func RunAction(ctx context.Context, ctl Control, kind, sessionID string) string 
 			return errText(err)
 		}
 		return resp.Detail
+	case "dismiss":
+		// The card goes away with the next snapshot; a refusal stays on it.
+		if _, err := ctl.DismissSession(ctx, sessionID); err != nil {
+			return errText(err)
+		}
+		return ""
 	}
 	return ""
 }

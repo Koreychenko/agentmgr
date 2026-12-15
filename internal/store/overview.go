@@ -28,7 +28,7 @@ func (s *Store) OverviewSessions(ctx context.Context, closedSince time.Time) ([]
 			WHERE session_id=s.session_id AND run_id=r.run_id AND
 			(type='task.completed' OR (type IN ('input.resolved','permission.resolved') AND reason='controller'))
 			ORDER BY sequence DESC LIMIT 1)
-		WHERE s.closed_at IS NULL OR s.closed_at>=? ORDER BY s.session_id DESC`, ts(closedSince))
+		WHERE s.dismissed_at='' AND (s.closed_at IS NULL OR s.closed_at>=?) ORDER BY s.session_id DESC`, ts(closedSince))
 	if err != nil {
 		return nil, err
 	}

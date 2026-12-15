@@ -1,6 +1,7 @@
 package overview
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -151,5 +152,46 @@ func TestPanelBackground(t *testing.T) {
 	}
 	if a := cards["ses_lost"].Actions; len(a) != 0 {
 		t.Errorf("lost actions: %+v", a)
+	}
+}
+
+// The ✕ is offered only for non-active sessions the manager may dismiss;
+// it is disabled where an exit cannot be confirmed.
+func TestPanelDismiss(t *testing.T) {
+	base := protocol.OverviewSession{SessionID: "s", Run: protocol.RunCompleted, Health: protocol.HealthResponsive, Attention: []string{}}
+	for _, c := range []struct {
+		name string
+		f    func(*protocol.OverviewSession)
+		want string // "", "on", "off"; label checked separately
+	}{
+		{"idle open", func(*protocol.OverviewSession) {}, "on"},
+		{"crashed", func(s *protocol.OverviewSession) { s.Closed, s.Health = true, protocol.HealthCrashed }, "on"},
+		{"running", func(s *protocol.OverviewSession) { s.Run = protocol.RunRunning }, ""},
+		{"stalled", func(s *protocol.OverviewSession) { s.Run, s.Attention = protocol.RunStalled, []string{"stalled"} }, ""},
+		{"question", func(s *protocol.OverviewSession) { s.Attention = []string{"input"} }, ""},
+		{"background", func(s *protocol.OverviewSession) { s.Background = protocol.BackgroundRunning }, ""},
+		{"background unknown", func(s *protocol.OverviewSession) { s.Background = protocol.BackgroundUnknown }, ""},
+		{"manual", func(s *protocol.OverviewSession) { s.Control = protocol.ControlManual }, ""},
+		{"parked closed", func(s *protocol.OverviewSession) { s.Closed, s.Control = true, protocol.ControlParked }, ""},
+		{"unreachable", func(s *protocol.OverviewSession) {
+			s.Health, s.Stale, s.Attention = protocol.HealthUnreachable, true, []string{"unreachable"}
+		}, "off"},
+		{"unresponsive", func(s *protocol.OverviewSession) { s.Health = protocol.HealthUnresponsive }, "off"},
+		{"failed turn, idle", func(s *protocol.OverviewSession) { s.Run, s.Attention = protocol.RunFailed, []string{"failed"} }, "on"},
+	} {
+		s := base
+		s.Attention = slices.Clone(base.Attention)
+		c.f(&s)
+		d := panelDismiss(s)
+		got := ""
+		if d != nil {
+			got = map[bool]string{true: "on", false: "off"}[d.Enabled]
+		}
+		if got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+	if d := panelDismiss(protocol.OverviewSession{Run: protocol.RunCompleted, Health: protocol.HealthResponsive}); d.Label != "Close ✕" {
+		t.Errorf("open label %q", d.Label)
 	}
 }

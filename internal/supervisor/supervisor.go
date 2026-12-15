@@ -257,6 +257,12 @@ func (s *Supervisor) Handle(ctx context.Context, op string, body json.RawMessage
 			return nil, err
 		}
 		return nil, s.release(in.SessionID)
+	case link.OpCloseIdle:
+		var in link.SessionRef
+		if err := json.Unmarshal(body, &in); err != nil {
+			return nil, err
+		}
+		return nil, s.closeIdle(in.SessionID)
 	case link.OpHandoffExpect:
 		var in link.HandoffExpect
 		if err := json.Unmarshal(body, &in); err != nil {
@@ -500,18 +506,31 @@ func (s *Supervisor) close(sessionID string) error {
 // the interactive CLI. It refuses, changing nothing, while a turn runs or a
 // question or permission is open; it never interrupts.
 func (s *Supervisor) release(sessionID string) error {
+	return s.stopIdle(sessionID, true)
+}
+
+// closeIdle stops an idle worker to close its session (dismissing it from the
+// panel). Like release it refuses, changing nothing, while the worker works.
+func (s *Supervisor) closeIdle(sessionID string) error {
+	return s.stopIdle(sessionID, false)
+}
+
+// stopIdle checks that the worker is idle and starts stopping it in one step
+// under its lock, so that no turn, request or background work can begin in
+// between; the exit is confirmed by session.exited.
+func (s *Supervisor) stopIdle(sessionID string, handoff bool) error {
 	ws, err := s.worker(sessionID)
 	if err != nil {
 		return err
 	}
 	ws.mu.Lock()
 	switch {
-	case s.interactive[ws.agentType] == nil:
+	case handoff && s.interactive[ws.agentType] == nil:
 		ws.mu.Unlock()
 		return protocol.Errorf(protocol.ErrCapabilityUnsupported, "manual takeover is not available for %s workers", ws.agentType)
-	case ws.closing && ws.handoff:
+	case ws.closing && ws.handoff == handoff:
 		ws.mu.Unlock()
-		return nil // already releasing
+		return nil // already stopping for this reason
 	case ws.closing:
 		ws.mu.Unlock()
 		return protocol.Errorf(protocol.ErrSessionClosed, "session is closing")
@@ -521,14 +540,14 @@ func (s *Supervisor) release(sessionID string) error {
 	case ws.waiting():
 		ws.mu.Unlock()
 		return protocol.Errorf(protocol.ErrBusy, "a question or permission request is open")
-	case ws.run == protocol.RunRunning || ws.run == protocol.RunStalled || ws.run == protocol.RunWaitingInput || ws.run == protocol.RunWaitingPermission:
+	case turnActive(ws.run):
 		ws.mu.Unlock()
 		return protocol.Errorf(protocol.ErrBusy, "a turn is running; wait until it ends")
 	case ws.backgroundLocked().State.Active():
 		ws.mu.Unlock()
 		return protocol.Errorf(protocol.ErrBusy, "background work may still be running; wait until it ends")
 	}
-	ws.closing, ws.handoff = true, true
+	ws.closing, ws.handoff = true, handoff
 	w := ws.w
 	ws.mu.Unlock()
 	s.stop(w)

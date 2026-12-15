@@ -566,6 +566,18 @@ type HandoffRequest struct {
 	SessionID string `json:"session_id"`
 }
 
+// DismissRequest asks to remove a session's card from the session overview
+// (local panel only). History, events and native transcripts are kept.
+type DismissRequest struct {
+	SessionID string `json:"session_id"`
+}
+
+// DismissResponse reports a dismissed session; refusals are errors.
+type DismissResponse struct {
+	SessionID string `json:"session_id"`
+	Dismissed bool   `json:"dismissed"`
+}
+
 // HandoffResponse describes the session's control after a handoff request.
 // Launch is set when a terminal should be opened to run the CLI; Title names
 // that terminal so an existing one can be focused instead of opening another.

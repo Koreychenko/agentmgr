@@ -158,6 +158,13 @@ func (c *Client) CheckControl(ctx context.Context, id string) (out protocol.Hand
 	return
 }
 
+// DismissSession closes an idle session's worker (waiting for its exit) or
+// confirms a closed one has none, and hides it from the overview.
+func (c *Client) DismissSession(ctx context.Context, id string) (out protocol.DismissResponse, err error) {
+	err = c.do(ctx, http.MethodPost, "/v1/sessions/dismiss", protocol.DismissRequest{SessionID: id}, &out)
+	return
+}
+
 func (c *Client) Overview(ctx context.Context) (out protocol.Overview, err error) {
 	err = c.do(ctx, http.MethodGet, "/v1/overview", nil, &out)
 	return

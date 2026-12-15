@@ -81,6 +81,9 @@ func NewHandler(svc *Service, log *slog.Logger) http.Handler {
 	mux.HandleFunc("POST /v1/handoff/take", jsonCmd(h, svc.TakeControl))
 	mux.HandleFunc("POST /v1/handoff/return", jsonCmd(h, svc.ReturnControl))
 	mux.HandleFunc("POST /v1/handoff/check", jsonCmd(h, svc.CheckControl))
+	// Dismissing a card from the local panel: privileged like takeover; the
+	// web overview and its stream stay read-only.
+	mux.HandleFunc("POST /v1/sessions/dismiss", jsonCmd(h, svc.DismissSession))
 	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, r *http.Request) { h.reply(w, protocol.OK{OK: true}, nil) })
 	return mux
 }

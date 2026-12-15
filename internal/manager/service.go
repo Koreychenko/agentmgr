@@ -49,7 +49,9 @@ type Service struct {
 	// handoff transitions per session; see handoff.go.
 	sessionLocks  sync.Map
 	handoffTiming handoffTiming
-	cfgPath       string // passed to local handoff launchers
+	// dismissTimeout overrides dismissWait (tests).
+	dismissTimeout time.Duration
+	cfgPath        string // passed to local handoff launchers
 }
 
 // SetConfigPath records the manager's config file for local launchers.

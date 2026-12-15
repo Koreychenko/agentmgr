@@ -138,6 +138,9 @@ var sessionControlColumns = [][2]string{
 	{"control_since", "TEXT NOT NULL DEFAULT ''"},
 	{"launch_id", "TEXT NOT NULL DEFAULT ''"},
 	{"cli_pid", "INTEGER NOT NULL DEFAULT 0"},
+	// dismissed_at: when the session was dismissed from the overview;
+	// written only by Dismiss, never by SaveSession.
+	{"dismissed_at", "TEXT NOT NULL DEFAULT ''"},
 }
 
 // addColumns adds missing columns to an existing table.
@@ -464,6 +467,28 @@ func (t *Tx) SaveSession(s Session) error {
 		ts(s.LastContactAt), boolInt(s.Closing), closed,
 		string(s.Control), s.ControlNote, s.ControlDetail, since, s.LaunchID, s.CLIPID, s.SessionID)
 	return err
+}
+
+// Dismiss hides a closed, worker-controlled session from the overview. It
+// reports false, changing nothing, unless the session is still in that state.
+func (t *Tx) Dismiss(sessionID string) (bool, error) {
+	res, err := t.tx.Exec(`UPDATE sessions SET dismissed_at=? WHERE session_id=? AND closed_at IS NOT NULL
+		AND control='' AND dismissed_at=''`, ts(time.Now()), sessionID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// Dismissed reports whether a session was dismissed from the overview.
+func (s *Store) Dismissed(ctx context.Context, sessionID string) (bool, error) {
+	var at string
+	err := s.db.QueryRowContext(ctx, `SELECT dismissed_at FROM sessions WHERE session_id=?`, sessionID).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, protocol.Errorf(protocol.ErrSessionNotFound, "session %s not found", sessionID)
+	}
+	return at != "", err
 }
 
 // SetUsage stores the latest usage snapshot of a session (JSON).

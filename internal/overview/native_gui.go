@@ -168,6 +168,9 @@ func panelCardView(c PanelCard, note string, control bool, act func(kind, id str
 		ui.Row().Style(s.Gap(6)).Children(func() {
 			ui.Text(c.Title).Style(s.Grow(1), s.Shrink(1), s.FontSize(15), s.FontWeight(s.Bold))
 			ui.Text(c.ID).Style(small)
+			if d := c.Dismiss; control && d != nil {
+				ui.Button(d.Label).Disabled(!d.Enabled).OnClick(func() { act(d.Kind, c.Key) })
+			}
 		})
 		ui.Text(c.Meta).Style(small)
 		ui.Row().Style(s.Gap(4), s.Wrap(true)).Children(func() {
