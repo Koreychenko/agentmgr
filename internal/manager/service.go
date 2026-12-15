@@ -186,6 +186,9 @@ func (s *Service) StartSession(ctx context.Context, req protocol.StartSessionReq
 	if req.Prompt == "" {
 		return protocol.StartSessionResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "prompt is required")
 	}
+	if err := validatePublicTitle(req.PublicTitle); err != nil {
+		return protocol.StartSessionResponse{}, err
+	}
 	h, err := s.host(req.Host)
 	if err != nil {
 		return protocol.StartSessionResponse{}, err
@@ -199,7 +202,7 @@ func (s *Service) StartSession(ctx context.Context, req protocol.StartSessionReq
 			if err := tx.InsertSession(ses); err != nil {
 				return err
 			}
-			if err := tx.InsertRun(store.Run{RunID: resp.RunID, SessionID: resp.SessionID, State: protocol.RunRunning}); err != nil {
+			if err := tx.InsertRun(store.Run{RunID: resp.RunID, SessionID: resp.SessionID, State: protocol.RunRunning}, req.PublicTitle); err != nil {
 				return err
 			}
 			return appendEvent(tx, &ses, resp.RunID, protocol.EvSessionStarting, "start_session", map[string]any{
@@ -263,6 +266,9 @@ func (s *Service) SendMessage(ctx context.Context, req protocol.SendMessageReque
 	if req.Text == "" {
 		return protocol.SendMessageResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "text is required")
 	}
+	if err := validatePublicTitle(req.PublicTitle); err != nil {
+		return protocol.SendMessageResponse{}, err
+	}
 	if req.Delivery == "" {
 		req.Delivery = protocol.DeliverQueue
 	}
@@ -284,7 +290,7 @@ func (s *Service) SendMessage(ctx context.Context, req protocol.SendMessageReque
 			if err := tx.SaveSession(cur); err != nil {
 				return err
 			}
-			return tx.InsertRun(store.Run{RunID: runID, SessionID: ses.SessionID, State: protocol.RunRunning})
+			return tx.InsertRun(store.Run{RunID: runID, SessionID: ses.SessionID, State: protocol.RunRunning}, req.PublicTitle)
 		})
 		return protocol.SendMessageResponse{RunID: runID}, err
 	})

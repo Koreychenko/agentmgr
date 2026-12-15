@@ -141,6 +141,11 @@ func (c *Client) Quota(ctx context.Context, host string) (out protocol.QuotaView
 	return
 }
 
+func (c *Client) Overview(ctx context.Context) (out protocol.Overview, err error) {
+	err = c.do(ctx, http.MethodGet, "/v1/overview", nil, &out)
+	return
+}
+
 func (c *Client) Snapshot(ctx context.Context) (out protocol.Snapshot, err error) {
 	err = c.do(ctx, http.MethodGet, "/v1/snapshot", nil, &out)
 	return

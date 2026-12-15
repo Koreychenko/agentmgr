@@ -69,6 +69,10 @@ CREATE TABLE IF NOT EXISTS runs (
 	started_at TEXT NOT NULL,
 	ended_at   TEXT
 );
+CREATE TABLE IF NOT EXISTS run_titles (
+	run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+	title  TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS requests (
 	request_id TEXT PRIMARY KEY,
 	kind       TEXT NOT NULL,
@@ -78,6 +82,10 @@ CREATE TABLE IF NOT EXISTS requests (
 	status     TEXT NOT NULL,
 	resolution TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS requests_open ON requests(session_id, kind) WHERE status='open';
+CREATE INDEX IF NOT EXISTS sessions_by_close ON sessions(closed_at);
+CREATE INDEX IF NOT EXISTS overview_milestones ON events(session_id, run_id, sequence DESC)
+	WHERE type='task.completed' OR (type IN ('input.resolved','permission.resolved') AND reason='controller');
 CREATE TABLE IF NOT EXISTS session_usage (
 	session_id TEXT PRIMARY KEY,
 	usage      BLOB NOT NULL
@@ -418,8 +426,11 @@ type Run struct {
 }
 
 // InsertRun creates a run.
-func (t *Tx) InsertRun(r Run) error {
+func (t *Tx) InsertRun(r Run, publicTitle string) error {
 	_, err := t.tx.Exec(`INSERT INTO runs (run_id, session_id, state, started_at) VALUES (?,?,?,?)`, r.RunID, r.SessionID, string(r.State), ts(time.Now()))
+	if err == nil && publicTitle != "" {
+		_, err = t.tx.Exec(`INSERT INTO run_titles (run_id, title) VALUES (?,?)`, r.RunID, publicTitle)
+	}
 	return err
 }
 

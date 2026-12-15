@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sessions · agentmgr</title>
+  <link rel="stylesheet" href="/overview.css">
+  <script src="/overview.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <p class="brand">agentmgr <span>Read only</span></p>
+        <h1>Sessions</h1>
+      </div>
+      <div id="connection" role="status">
+        <strong id="status">Connecting</strong>
+        <div id="snapshot"></div>
+      </div>
+    </header>
+    <div id="notice" role="alert" hidden></div>
+    <div id="counts"></div>
+    <div id="sections"></div>
+    <footer>Updates every 10 seconds while visible. Includes sessions closed in the last 24 hours.</footer>
+  </main>
+</body>
+</html>

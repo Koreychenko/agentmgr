@@ -73,6 +73,55 @@ Example configuration (`ssh_target` defaults to the host name and `remote_binary
 
 **Use one manager per supervisor.** Two managers connected to the same host and user would acknowledge each other's events in the shared supervisor log.
 
+## Read-only session overview
+
+With the manager running, start `agentmgr overview` separately and open
+`http://127.0.0.1:8787/`. Stop it with Ctrl-C. It is off by default and always
+binds to IPv4 loopback. `-port` changes the port; `-config` selects the same
+configuration (and manager socket) as `agentmgr serve`. Starting or stopping
+the page does not restart the manager or its workers.
+
+The page covers **one manager**, including workers on its SSH hosts. It shows
+open sessions and those closed in the last 24 hours, with requests, stalls,
+failures and connection problems first. It fetches `/api/overview` every
+10 seconds while visible. On a connection error, any previous snapshot stays
+visible and is marked stale. A snapshot over 30 seconds old is also marked
+stale. Last contact is a worker observation received by the manager, not a
+host heartbeat. Two minutes without an observation can simply mean a quiet
+worker. An unreachable host means process state is unknown, not a crash.
+
+Add an optional `"public_title": "Check release notes"` to `start_session`
+or `send_message` for **that turn only**. Omit it for an untitled turn. Use
+at most 80 printable characters, without `/` or `\`. Titles and host aliases
+are visible to every viewer: never put prompts, paths or secrets in them.
+The page never derives a title from the prompt or displays results, errors,
+questions or permission details. It can show the latest recorded milestone
+for the current run while its event is retained: a controller answer or
+decision recorded, or an explicit worker report of task completion. These
+are fixed labels with a source and time, not the underlying messages.
+A completed turn alone says nothing about whether the task is done.
+
+**Access:** The listener has no login. Other users on the same machine can
+read it. Only the page, its two assets and the read-only overview JSON are
+served. The manager's Unix socket is privileged; **never proxy that socket**
+or publish the listener to the Internet.
+
+For phone access, you can optionally use your own private
+[Tailscale Serve](https://tailscale.com/kb/1312/serve) setup. Restrict access
+to trusted viewers with your tailnet policy. For example, with your actual
+machine's HTTPS hostname in place of `workstation.example.ts.net`:
+
+```sh
+# In separate terminals on the manager machine:
+agentmgr overview -serve-host workstation.example.ts.net
+tailscale serve http://127.0.0.1:8787
+```
+
+Open the private HTTPS URL printed by Serve on your phone. `-serve-host`
+accepts that extra Host header; it does not change the bind address or
+authenticate viewers. Use a dedicated Serve root, not a path prefix or
+public Funnel. You manage Serve independently; agentmgr does not set it up.
+
 ## Controller session
 
 Start the controller through agentmgr. You get the usual interface, and agentmgr passes all arguments through:

@@ -300,6 +300,7 @@ type StartSessionRequest struct {
 	Host            string    `json:"host" jsonschema:"host name as list_hosts shows it; local is this machine"`
 	Cwd             string    `json:"cwd" jsonschema:"absolute working directory on that host"`
 	Prompt          string    `json:"prompt" jsonschema:"initial task for the worker"`
+	PublicTitle     string    `json:"public_title,omitempty" jsonschema:"Optional public overview label for this turn only. Up to 80 printable characters; no prompts, paths or sensitive details."`
 }
 
 // openCodeSessionID is OpenCode's own session ID: "ses_", 12 hex digits of
@@ -337,10 +338,11 @@ type StartSessionResponse struct {
 }
 
 type SendMessageRequest struct {
-	CommandID string         `json:"command_id" jsonschema:"unique idempotency key"`
-	SessionID string         `json:"session_id"`
-	Text      string         `json:"text"`
-	Delivery  DeliveryPolicy `json:"delivery,omitempty" jsonschema:"queue (default), steer or reject_if_busy"`
+	CommandID   string         `json:"command_id" jsonschema:"unique idempotency key"`
+	SessionID   string         `json:"session_id"`
+	Text        string         `json:"text"`
+	Delivery    DeliveryPolicy `json:"delivery,omitempty" jsonschema:"queue (default), steer or reject_if_busy"`
+	PublicTitle string         `json:"public_title,omitempty" jsonschema:"Optional public overview label for this turn only. Up to 80 printable characters; no prompts, paths or sensitive details. Omit for an untitled turn."`
 }
 
 type SendMessageResponse struct {

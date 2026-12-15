@@ -32,6 +32,7 @@ import (
 	"github.com/koreychenko/agentmgr/internal/config"
 	"github.com/koreychenko/agentmgr/internal/manager"
 	"github.com/koreychenko/agentmgr/internal/mcpserver"
+	"github.com/koreychenko/agentmgr/internal/overview"
 	"github.com/koreychenko/agentmgr/internal/protocol"
 	"github.com/koreychenko/agentmgr/internal/store"
 	"github.com/koreychenko/agentmgr/internal/supervisor"
@@ -57,6 +58,7 @@ commands:
   call <tool>         run a controller tool with JSON arguments from stdin
   host add|remove|list  manage remote worker hosts (ssh)
   status              print sessions known to the manager
+  overview            serve a read-only session overview on 127.0.0.1
   version             print the version
 `
 
@@ -172,6 +174,18 @@ func run(ctx context.Context, cmd string, args []string) error {
 		return callTool(ctx, cfg, fs.Arg(0), os.Stdin, os.Stdout)
 	case "host":
 		return hostCmd(ctx, config.DefaultPath(), args)
+	case "overview":
+		port := fs.Int("port", 8787, "localhost HTTP port")
+		serveHost := fs.String("serve-host", "", "also accept this exact HTTPS hostname from a private reverse proxy")
+		_ = fs.Parse(args)
+		if fs.NArg() != 0 {
+			return errors.New("usage: agentmgr overview [-config path] [-port number] [-serve-host hostname]")
+		}
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
+			return err
+		}
+		return overview.Serve(ctx, *port, *serveHost, manager.NewClient(cfg.ManagerSocket).Overview)
 	case "status":
 		_ = fs.Parse(args)
 		cfg, err := config.Load(*cfgPath)

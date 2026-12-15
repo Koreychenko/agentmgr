@@ -44,6 +44,10 @@ func NewHandler(svc *Service, log *slog.Logger) http.Handler {
 		}
 		h.reply(w, v, err)
 	})
+	mux.HandleFunc("GET /v1/overview", func(w http.ResponseWriter, r *http.Request) {
+		v, err := svc.Overview(r.Context())
+		h.reply(w, v, err)
+	})
 	mux.HandleFunc("GET /v1/snapshot", func(w http.ResponseWriter, r *http.Request) {
 		v, err := svc.Snapshot(r.Context())
 		h.reply(w, v, err)
