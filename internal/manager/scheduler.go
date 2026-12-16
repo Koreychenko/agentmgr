@@ -30,7 +30,7 @@ func (s *Service) RunScheduler(ctx context.Context) {
 	}
 }
 
-// The manager socket is already user-private. Within that boundary the OMP
+// The manager socket is already user-private. Within that boundary the native
 // adapter supplies a session capability out of band to the MCP connection.
 // Only its digest is stored; two sessions cannot name each other's namespace.
 func schedulerRoute[In, Out any](mux *http.ServeMux, h *api, name string, apply func(*store.Tx, string, In) (Out, error)) {
@@ -38,7 +38,7 @@ func schedulerRoute[In, Out any](mux *http.ServeMux, h *api, name string, apply 
 		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		key, err := hex.DecodeString(token)
 		if !ok || err != nil || len(key) != 32 {
-			h.reply(w, nil, protocol.Errorf(protocol.ErrCapabilityUnsupported, "scheduler requires an authenticated OMP controller session"))
+			h.reply(w, nil, protocol.Errorf(protocol.ErrCapabilityUnsupported, "scheduler requires an authenticated controller session"))
 			return
 		}
 		digest := sha256.Sum256(key)

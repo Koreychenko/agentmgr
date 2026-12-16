@@ -100,7 +100,7 @@ func TestOpenCodeConfigContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := cfg["mcp"].(map[string]any)["servers"].(map[string]any)["agentmgr"].(map[string]any)
-	if srv["type"] != "local" || srv["codemode"] != false || !reflect.DeepEqual(srv["command"], []any{"/bin/agentmgr", "mcp", "-socket", "/run/m.sock"}) {
+	if srv["type"] != "local" || srv["codemode"] != false || !reflect.DeepEqual(srv["command"], []any{"/bin/agentmgr", "mcp", "-socket", "/run/m.sock", "-native", "opencode"}) {
 		t.Fatalf("server %v", srv)
 	}
 	if !reflect.DeepEqual(cfg["instructions"], []any{"/c/instr.md"}) {

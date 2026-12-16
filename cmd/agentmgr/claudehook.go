@@ -22,6 +22,7 @@ import (
 	"github.com/koreychenko/agentmgr/internal/eventmsg"
 	"github.com/koreychenko/agentmgr/internal/manager"
 	"github.com/koreychenko/agentmgr/internal/protocol"
+	"github.com/koreychenko/agentmgr/internal/turnsched"
 )
 
 // Exit code with which an asyncRewake hook wakes the Claude Code session; its
@@ -211,14 +212,52 @@ func firstNonEmpty(ss ...string) string {
 // claudeSettings is passed with --settings: hooks that keep one event waiter
 // armed for the session (started with the session, re-armed after every turn).
 func claudeSettings(self string) ([]byte, error) {
-	hook := []map[string]any{{"hooks": []map[string]any{{
-		"type":        "command",
-		"command":     strconv.Quote(self) + " claude-wait",
-		"asyncRewake": true,
-		"timeout":     int((waitBudget + time.Hour).Seconds()),
-	}}}}
+	command := func(args string, async bool) map[string]any {
+		h := map[string]any{"type": "command", "command": strconv.Quote(self) + " " + args}
+		if async {
+			h["asyncRewake"] = true
+			h["timeout"] = int((waitBudget + time.Hour).Seconds())
+		}
+		return h
+	}
+	record := command("claude-schedule", false)
+	wake := command("claude-schedule -wait", true)
+	observe := []map[string]any{{"hooks": []any{record}}}
+	arm := []map[string]any{{"hooks": []any{record, wake, command("claude-wait", true)}}}
 	return json.Marshal(map[string]any{"hooks": map[string]any{
-		"SessionStart": hook,
-		"Stop":         hook,
+		"SessionStart": arm, "Stop": arm, "StopFailure": []map[string]any{{"hooks": []any{record, wake}}},
+		"Interrupt":        []map[string]any{{"hooks": []any{record, wake}}},
+		"UserPromptSubmit": observe, "SessionEnd": observe,
+		"PreToolUse": []map[string]any{{"matcher": "^mcp__agentmgr__.*schedul", "hooks": []any{record}}},
+	}})
+}
+
+func claudeSchedule(ctx context.Context, cfg config.Config, wait bool, stdin io.Reader, stdout io.Writer) error {
+	var h turnsched.ClaudeHook
+	if err := json.NewDecoder(stdin).Decode(&h); err != nil {
+		return err
+	}
+	h.Launch = os.Getenv("AGENTMGR_CLAUDE_LAUNCH")
+	if h.Launch == "" || h.AgentID != "" {
+		return nil
+	}
+	s := turnsched.Sessions{Dir: controllerDir(), Agent: protocol.AgentClaude}
+	c := manager.NewClient(cfg.ManagerSocket)
+	if wait {
+		ctx, cancel := context.WithTimeout(ctx, waitBudget)
+		defer cancel()
+		go watchAncestors(ctx, cancel, &atomic.Bool{})
+		if marker := s.WaitClaude(ctx, c, h); marker != "" {
+			fmt.Fprintln(os.Stderr, marker)
+			os.Exit(exitRewake)
+		}
+		return nil
+	}
+	text, err := s.ObserveClaude(ctx, c, h)
+	if err != nil || text == "" {
+		return err
+	}
+	return json.NewEncoder(stdout).Encode(map[string]any{"hookSpecificOutput": map[string]string{
+		"hookEventName": "UserPromptSubmit", "additionalContext": text,
 	}})
 }

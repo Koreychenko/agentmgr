@@ -324,13 +324,12 @@ Ignore the `codex --remote unix://… resume …` hint on exit: that socket no l
 
 Commands with side effects are idempotent by `command_id`. Retrying returns the original outcome; changing the payload yields `command_conflict`. Answering a closed, stale or unrelated question returns `question_closed`. SQLite resolves races between answering a question and the worker withdrawing it in a single atomic transaction.
 
-### Schedule a controller turn (OMP)
+### Schedule a controller turn
 
-Use `agentmgr omp` with a saved session. The same MCP server lists the
-scheduler tools alongside the worker tools. The receiver binds calls to
-the current OMP session automatically; a session ID in a prompt cannot
-select another controller. Unbound clients and other controller types
-cannot schedule or read these turns.
+Use `agentmgr omp` with a saved session, `agentmgr claude`, `agentmgr codex`
+or `agentmgr opencode`. The agentmgr MCP tools use the calling session's
+identity, not a session ID in the prompt. Unbound clients cannot schedule
+or read turns. Keep the controller state directory when resuming.
 
 Call `schedule_task` with a `command_id`, `prompt`, and **either** an
 absolute `run_at` (RFC 3339 with offset, millisecond precision) **or** a
@@ -356,20 +355,28 @@ the instant ten minutes from now. Examples:
   succeeded or background work finished.
 
 The manager keeps due work in SQLite while the session is busy or closed.
-Resume the same session with `agentmgr omp --resume <id>` under the same
-local user and state directory. Keep `$XDG_STATE_HOME/agentmgr/controllers`
-(default `~/.local/state/agentmgr/controllers`) private and intact: it holds
-session credentials and unsent result receipts. Like the manager socket,
-these protect against accidental cross-session access, not code running
-as the same OS user.
+Resume the original session under the same OS user. A schedule uses that
+session's context and permissions, not a new worker's.
+Keep `$XDG_STATE_HOME/agentmgr/controllers` (default
+`~/.local/state/agentmgr/controllers`) private and intact: it holds session
+credentials and unsent result receipts. Like the manager socket, they protect
+against accidental cross-session access, not code running as the same user.
 
-The receiver starts an agent-attributed turn in that session's current
-context, not a worker. It records admission from the OMP branch entry
-and captures the final assistant text automatically. OMP's extension API
-does not atomically acknowledge submission. If a disconnect or crash
-leaves a dispatch in doubt, the receiver reconciles it on reconnect;
-it never automatically resends uncertain work. Inspect the transcript
-before scheduling a replacement.
+- **OMP** (`agentmgr omp --resume <id>`): the receiver records the
+  agent-attributed turn from the saved branch.
+- **Claude Code** (`agentmgr claude --resume <id>`): the wake hook sends
+  only a one-use marker. The matching session receives the task as hook
+  context. The Stop hook supplies the final answer for that prompt.
+- **Codex** (`agentmgr codex resume <id>`): the App Server queues the task
+  in its original loaded thread, even while you view another thread.
+  Closed threads wait. The result comes from the matching native turn.
+- **OpenCode 2.x** (`agentmgr opencode --session <id>`): select the
+  original root session. The bridge checks its input ID and the messages
+  between idle boundaries. A mixed turn is `ambiguous`, not a reply.
+
+Submission and recording aren't atomic. If the bridge cannot prove what
+happened after a disconnect or overlapping input, it does not automatically
+send the task again. Inspect the transcript before scheduling a replacement.
 
 ### Hand off a terminal session to a worker
 
