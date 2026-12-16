@@ -115,7 +115,7 @@ func run(ctx context.Context, cmd string, args []string) error {
 			cfg.ManagerSocket = *socket
 		}
 		mcpserver.Version = version
-		return mcpserver.New(manager.NewClient(cfg.ManagerSocket)).Run(ctx, &mcp.StdioTransport{})
+		return mcpserver.New(manager.NewClient(cfg.ManagerSocket).WithController(os.Getenv("AGENTMGR_CONTROLLER"))).Run(ctx, &mcp.StdioTransport{})
 	case "worker-tools":
 		session := fs.String("session", "", "worker session id")
 		socket := fs.String("socket", "", "supervisor socket")
@@ -271,6 +271,7 @@ func serve(ctx context.Context, cfg config.Config, cfgPath string, log *slog.Log
 		log.Error("record handoff startup", "err", err)
 	}
 	go svc.RunControlWatch(ctx)
+	go svc.RunScheduler(ctx)
 	hosts := map[string]manager.HostLink{}
 	for name, hc := range cfg.Hosts {
 		h := manager.NewHostConn(name, hc, cfg, svc, log.With("component", "hostconn"))

@@ -101,9 +101,9 @@ CREATE TABLE IF NOT EXISTS session_background (
 CREATE TABLE IF NOT EXISTS host_cursors (
 	host     TEXT PRIMARY KEY,
 	instance TEXT NOT NULL,
-	host_seq INTEGER NOT NULL
-);
-`
+ 	host_seq INTEGER NOT NULL
+ );
+` + schedulerSchema
 
 // Store wraps the SQLite database.
 type Store struct{ db *sql.DB }

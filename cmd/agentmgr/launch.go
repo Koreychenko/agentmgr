@@ -120,7 +120,10 @@ func callTool(ctx context.Context, cfg config.Config, name string, r io.Reader, 
 	if err != nil {
 		return err
 	}
-	l, err := mcpserver.NewLocal(ctx, manager.NewClient(cfg.ManagerSocket))
+	if socket := os.Getenv("AGENTMGR_SOCKET"); socket != "" {
+		cfg.ManagerSocket = socket
+	}
+	l, err := mcpserver.NewLocal(ctx, manager.NewClient(cfg.ManagerSocket).WithController(os.Getenv("AGENTMGR_CONTROLLER")))
 	if err != nil {
 		return err
 	}

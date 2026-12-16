@@ -324,6 +324,53 @@ Ignore the `codex --remote unix://… resume …` hint on exit: that socket no l
 
 Commands with side effects are idempotent by `command_id`. Retrying returns the original outcome; changing the payload yields `command_conflict`. Answering a closed, stale or unrelated question returns `question_closed`. SQLite resolves races between answering a question and the worker withdrawing it in a single atomic transaction.
 
+### Schedule a controller turn (OMP)
+
+Use `agentmgr omp` with a saved session. The same MCP server lists the
+scheduler tools alongside the worker tools. The receiver binds calls to
+the current OMP session automatically; a session ID in a prompt cannot
+select another controller. Unbound clients and other controller types
+cannot schedule or read these turns.
+
+Call `schedule_task` with a `command_id`, `prompt`, and **either** an
+absolute `run_at` (RFC 3339 with offset, millisecond precision) **or** a
+five-field `cron` and IANA `timezone`. For “in ten minutes”, calculate
+the instant ten minutes from now. Examples:
+
+```json
+{"command_id":"reminder-1","prompt":"Remind me to check the build.","run_at":"2027-01-05T10:10:00+01:00"}
+{"command_id":"weekly-1","prompt":"Summarize this week's open items.","cron":"0 9 * * MON","timezone":"Europe/Paris"}
+```
+
+- `list_schedules`, `get_schedule`, `edit_schedule` and `pause_schedule`
+  manage the series. Use `paused: false` to resume. Pausing holds pending
+  work; elapsed occurrences catch up on resume.
+- `list_scheduled_runs` (optional `schedule_id`, `limit`, `offset`) and
+  `get_scheduled_run` show individual occurrences, including the next cron
+  occurrence. `edit_scheduled_run`, `reschedule_run` and
+  `cancel_scheduled_run` change only a **pending** run. The original
+  `occurrence` stays fixed when its `run_at` moves.
+- `get_scheduled_result` by `run_id` reads the persisted final reply or
+  `no_text`, `interrupted`, `failed` or `ambiguous` outcome. A reply is
+  evidence of what the assistant said, not proof that an external action
+  succeeded or background work finished.
+
+The manager keeps due work in SQLite while the session is busy or closed.
+Resume the same session with `agentmgr omp --resume <id>` under the same
+local user and state directory. Keep `$XDG_STATE_HOME/agentmgr/controllers`
+(default `~/.local/state/agentmgr/controllers`) private and intact: it holds
+session credentials and unsent result receipts. Like the manager socket,
+these protect against accidental cross-session access, not code running
+as the same OS user.
+
+The receiver starts an agent-attributed turn in that session's current
+context, not a worker. It records admission from the OMP branch entry
+and captures the final assistant text automatically. OMP's extension API
+does not atomically acknowledge submission. If a disconnect or crash
+leaves a dispatch in doubt, the receiver reconciles it on reconnect;
+it never automatically resends uncertain work. Inspect the transcript
+before scheduling a replacement.
+
 ### Hand off a terminal session to a worker
 
 Stop the original process first. Call `start_session` on the same host, as the same user and in the same directory:
