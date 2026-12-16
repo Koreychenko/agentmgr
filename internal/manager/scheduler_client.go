@@ -7,6 +7,21 @@ import (
 	"github.com/koreychenko/agentmgr/internal/protocol"
 )
 
+// Adapter operations, deliberately not exposed as MCP tools.
+func (c *Client) Claim(ctx context.Context, attempt string) (out protocol.ScheduledRun, err error) {
+	err = c.do(ctx, http.MethodPost, "/v1/scheduler/claim", protocol.ScheduledClaim{AttemptID: attempt}, &out)
+	return
+}
+
+func (c *Client) Inflight(ctx context.Context) (out protocol.ScheduledRun, err error) {
+	err = c.do(ctx, http.MethodPost, "/v1/scheduler/inflight", struct{}{}, &out)
+	return
+}
+
+func (c *Client) Receipt(ctx context.Context, receipt protocol.ScheduledReceipt) error {
+	return c.do(ctx, http.MethodPost, "/v1/scheduler/receipt", receipt, nil)
+}
+
 func (c *Client) ScheduleTask(ctx context.Context, in protocol.ScheduleTaskRequest) (out protocol.Schedule, err error) {
 	err = c.do(ctx, http.MethodPost, "/v1/scheduler/schedule_task", in, &out)
 	return

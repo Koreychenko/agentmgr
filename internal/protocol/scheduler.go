@@ -76,7 +76,7 @@ type ScheduledRun struct {
 	Prompt     string `json:"prompt"`
 	State      string `json:"state"`
 	AttemptID  string `json:"attempt_id,omitempty"`
-	TurnID     string `json:"turn_id,omitempty"` // OMP custom-message entry, not a local turn index
+	TurnID     string `json:"turn_id,omitempty"` // Native turn or input ID, not a local turn index.
 }
 
 type ScheduledRuns struct {

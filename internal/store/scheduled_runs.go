@@ -92,7 +92,7 @@ func (t *Tx) Inflight(owner string) (protocol.ScheduledRun, error) {
 	return r, err
 }
 
-// Claim is a one-way fence before the non-transactional OMP submission. A
+// Claim is a one-way fence before the non-transactional native submission. A
 // dropped response must be reconciled, never treated as another grant.
 func (t *Tx) Claim(owner, attemptID string, now time.Time) (protocol.ScheduledRun, error) {
 	active, err := t.Inflight(owner)

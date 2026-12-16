@@ -26,8 +26,13 @@ import (
 	"github.com/koreychenko/agentmgr/internal/manager"
 	"github.com/koreychenko/agentmgr/internal/mcpserver"
 	"github.com/koreychenko/agentmgr/internal/opencodectl"
+	"github.com/koreychenko/agentmgr/internal/protocol"
 	"github.com/koreychenko/agentmgr/receiver"
 )
+
+func controllerDir() string {
+	return filepath.Join(filepath.Dir(config.Default().DBPath), "controllers")
+}
 
 // cacheDir holds files agentmgr generates for launched controller sessions.
 func cacheDir() (string, error) {
@@ -149,7 +154,7 @@ func launchClaude(ctx context.Context, cfg config.Config, args []string) error {
 		return err
 	}
 	mcpCfg, err := json.Marshal(map[string]any{"mcpServers": map[string]any{
-		"agentmgr": map[string]any{"command": self, "args": []string{"mcp", "-socket", cfg.ManagerSocket}},
+		"agentmgr": map[string]any{"command": self, "args": []string{"mcp", "-socket", cfg.ManagerSocket, "-native", "claude"}},
 	}})
 	if err != nil {
 		return err
@@ -167,7 +172,8 @@ func launchClaude(ctx context.Context, cfg config.Config, args []string) error {
 		return err
 	}
 	warnIfManagerDown(ctx, cfg)
-	return execAgent(cfg.ClaudeBinary, append([]string{"--mcp-config", mcpPath, "--settings", settingsPath}, args...), os.Environ())
+	env := append(os.Environ(), "AGENTMGR_CLAUDE_LAUNCH="+protocol.NewID("launch"))
+	return execAgent(cfg.ClaudeBinary, append([]string{"--mcp-config", mcpPath, "--settings", settingsPath}, args...), env)
 }
 
 // launchCodex starts an interactive Codex session as the controller. Codex's
@@ -228,7 +234,7 @@ func launchCodex(ctx context.Context, cfg config.Config, args []string) error {
 	bctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
-		b := &codexctl.Bridge{Socket: sock, Manager: manager.NewClient(cfg.ManagerSocket), Log: log, OutageAfter: cfg.Timeouts.HostLoss.D()}
+		b := &codexctl.Bridge{Socket: sock, Manager: manager.NewClient(cfg.ManagerSocket), Log: log, OutageAfter: cfg.Timeouts.HostLoss.D(), StateDir: controllerDir()}
 		if err := b.Run(bctx); err != nil && bctx.Err() == nil {
 			log.Error("event bridge stopped", "err", err)
 		}
@@ -262,7 +268,7 @@ func codexOverrides(ctx context.Context, cfg config.Config, self string) ([]stri
 	toml := func(v any) string { b, _ := json.Marshal(v); return string(b) } // JSON strings/arrays are valid TOML values
 	out := []string{
 		"-c", "mcp_servers.agentmgr.command=" + toml(self),
-		"-c", "mcp_servers.agentmgr.args=" + toml([]string{"mcp", "-socket", cfg.ManagerSocket}),
+		"-c", "mcp_servers.agentmgr.args=" + toml([]string{"mcp", "-socket", cfg.ManagerSocket, "-native", "codex", "-state", controllerDir()}),
 		"-c", "developer_instructions=" + toml(mcpserver.Instructions+
 			" Messages starting with \"[agentmgr background-worker event\" are delivered by agentmgr, not typed by the user."),
 	}
@@ -360,7 +366,7 @@ func launchOpenCode(ctx context.Context, cfg config.Config, args []string) error
 	log.Info("opencode server up", "url", url, "dir", dir)
 	warnIfManagerDown(ctx, cfg)
 
-	b := &opencodectl.Bridge{URL: url, Password: password, Manager: manager.NewClient(cfg.ManagerSocket), Log: log, OutageAfter: cfg.Timeouts.HostLoss.D()}
+	b := &opencodectl.Bridge{URL: url, Password: password, Manager: manager.NewClient(cfg.ManagerSocket), Log: log, OutageAfter: cfg.Timeouts.HostLoss.D(), StateDir: controllerDir()}
 	if tuiArgs, err = resolveOpenCodeSession(ctx, b, dir, tuiArgs); err != nil {
 		return err
 	}
@@ -618,7 +624,7 @@ func openCodeConfigContent(existing, self, socket, instructions string) (string,
 	}
 	servers["agentmgr"] = map[string]any{
 		"type":     "local",
-		"command":  []string{self, "mcp", "-socket", socket},
+		"command":  []string{self, "mcp", "-socket", socket, "-native", "opencode"},
 		"codemode": false,
 	}
 	instr, err := list("instructions")

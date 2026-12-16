@@ -32,6 +32,7 @@ const callTimeout = 30 * time.Second
 // Bridge connects the manager's event stream to the Codex TUI's thread.
 type Bridge struct {
 	Socket      string // app-server unix socket
+	StateDir    string
 	Manager     *manager.Client
 	Log         *slog.Logger
 	OutageAfter time.Duration
@@ -66,6 +67,8 @@ type rpcMessage struct {
 // Run connects (retrying until the app-server accepts) and delivers events
 // until ctx is done or the connection is lost.
 func (b *Bridge) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	b.pending = map[int64]chan rpcMessage{}
 	b.wake = make(chan struct{}, 1)
 	if err := b.dial(ctx); err != nil {
@@ -75,7 +78,8 @@ func (b *Bridge) Run(ctx context.Context) error {
 	readErr := make(chan error, 1)
 	go func() { readErr <- b.read(ctx) }()
 	if _, err := b.call(ctx, "initialize", map[string]any{
-		"clientInfo": map[string]any{"name": "agentmgr", "version": "1"},
+		"clientInfo":   map[string]any{"name": "agentmgr", "version": "1"},
+		"capabilities": map[string]bool{"experimentalApi": true},
 	}); err != nil {
 		return fmt.Errorf("initialize: %w", err)
 	}
@@ -83,6 +87,9 @@ func (b *Bridge) Run(ctx context.Context) error {
 		return err
 	}
 	go b.follow(ctx)
+	if b.StateDir != "" {
+		go b.schedules(ctx)
+	}
 	for {
 		select {
 		case <-ctx.Done():

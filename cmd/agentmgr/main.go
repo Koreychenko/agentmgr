@@ -2,7 +2,7 @@
 
 // Command agentmgr is the agent manager: a manager daemon with an embedded
 // local supervisor, a standalone supervisor for remote hosts, the MCP server
-// for the controlling OMP session, and the worker-tools MCP server.
+// for the controlling session, and the worker-tools MCP server.
 package main
 
 import (
@@ -37,6 +37,7 @@ import (
 	"github.com/koreychenko/agentmgr/internal/protocol"
 	"github.com/koreychenko/agentmgr/internal/store"
 	"github.com/koreychenko/agentmgr/internal/supervisor"
+	"github.com/koreychenko/agentmgr/internal/turnsched"
 	"github.com/koreychenko/agentmgr/internal/workertools"
 )
 
@@ -48,7 +49,7 @@ commands:
   serve               run the manager with an embedded local supervisor
   supervisor          run a standalone host supervisor (remote hosts)
   supervisor attach   bridge stdio to the local supervisor socket (ssh remote command)
-  mcp                 MCP server for the controlling OMP session (stdio)
+  mcp                 MCP server for the controlling session (stdio)
   worker-tools        MCP server injected into Claude workers (stdio)
   omp [omp args]      start an interactive OMP session as the controlling agent
   claude [claude args] start an interactive Claude Code session as the controlling agent
@@ -106,6 +107,8 @@ func run(ctx context.Context, cmd string, args []string) error {
 		return runSupervisor(ctx, cfg, logger())
 	case "mcp":
 		socket := fs.String("socket", "", "manager socket (overrides the config; set by launchers whose agent filters the environment)")
+		native := fs.String("native", "", "native MCP host (set by the launcher)")
+		state := fs.String("state", controllerDir(), "controller state directory")
 		_ = fs.Parse(args)
 		cfg, err := config.Load(*cfgPath)
 		if err != nil {
@@ -115,7 +118,8 @@ func run(ctx context.Context, cmd string, args []string) error {
 			cfg.ManagerSocket = *socket
 		}
 		mcpserver.Version = version
-		return mcpserver.New(manager.NewClient(cfg.ManagerSocket).WithController(os.Getenv("AGENTMGR_CONTROLLER"))).Run(ctx, &mcp.StdioTransport{})
+		client := manager.NewClient(cfg.ManagerSocket).WithController(os.Getenv("AGENTMGR_CONTROLLER"))
+		return mcpserver.NewNative(client, turnsched.Sessions{Dir: *state, Agent: protocol.AgentType(*native)}).Run(ctx, &mcp.StdioTransport{})
 	case "worker-tools":
 		session := fs.String("session", "", "worker session id")
 		socket := fs.String("socket", "", "supervisor socket")
@@ -150,6 +154,14 @@ func run(ctx context.Context, cmd string, args []string) error {
 			return err
 		}
 		return launchOpenCode(ctx, cfg, args)
+	case "claude-schedule":
+		wait := fs.Bool("wait", false, "wait for one scheduled wake")
+		_ = fs.Parse(args)
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
+			return err
+		}
+		return claudeSchedule(ctx, cfg, *wait, os.Stdin, os.Stdout)
 	case "claude-wait":
 		cfg, err := config.Load(config.DefaultPath())
 		if err != nil {

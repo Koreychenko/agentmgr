@@ -55,7 +55,9 @@ type Bridge struct {
 	Log         *slog.Logger
 	OutageAfter time.Duration
 	// Session is the session the TUI opens with, if known (--session).
-	Session string
+	Session  string
+	StateDir string
+	selected string // last native selection, in stream order; cleared on SSE loss
 	// HTTP is the client for the server (default: a plain client).
 	HTTP *http.Client
 
@@ -101,6 +103,8 @@ func (b *Bridge) Target() string {
 // done; it returns early if the OpenCode server's event stream cannot be
 // reached at all.
 func (b *Bridge) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	if b.HTTP == nil {
 		b.HTTP = &http.Client{}
 	}
@@ -109,6 +113,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 	b.reclaim = map[string]*outbox{}
 	b.wake = make(chan struct{}, 1)
 	b.target = b.Session
+	b.selected = b.Session
 	b.mu.Unlock()
 	connected := make(chan struct{})
 	serverErr := make(chan error, 1)
@@ -121,6 +126,9 @@ func (b *Bridge) Run(ctx context.Context) error {
 		return nil
 	}
 	go b.follow(ctx)
+	if b.StateDir != "" {
+		go b.schedules(ctx)
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -149,6 +157,15 @@ func (b *Bridge) auth(r *http.Request) {
 
 // call performs one JSON request against the server and decodes {"data":…}.
 func (b *Bridge) call(ctx context.Context, method, path string, body, out any) error {
+	if out != nil {
+		out = &struct {
+			Data any `json:"data"`
+		}{out}
+	}
+	return b.request(ctx, method, path, body, out)
+}
+
+func (b *Bridge) request(ctx context.Context, method, path string, body, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	var rd io.Reader
@@ -172,20 +189,15 @@ func (b *Bridge) call(ctx context.Context, method, path string, body, out any) e
 		return err
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if resp.StatusCode >= 300 {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return &StatusError{Status: resp.StatusCode, Body: strings.TrimSpace(string(data))}
 	}
-	if out == nil || len(data) == 0 {
-		return nil
-	}
-	var env struct {
-		Data json.RawMessage `json:"data"`
-	}
-	if err := json.Unmarshal(data, &env); err != nil {
+	if out == nil {
+		_, err = io.Copy(io.Discard, resp.Body)
 		return err
 	}
-	return json.Unmarshal(env.Data, out)
+	return json.NewDecoder(resp.Body).Decode(out)
 }
 
 // StatusError is a non-2xx answer of the OpenCode server.
@@ -222,6 +234,9 @@ func (b *Bridge) events(ctx context.Context, connected chan struct{}) error {
 		if ctx.Err() != nil {
 			return nil
 		}
+		b.mu.Lock()
+		b.selected = ""
+		b.mu.Unlock()
 		failures++
 		b.Log.Warn("opencode event stream ended", "err", err)
 		if failures >= 30 {
@@ -315,6 +330,9 @@ func (b *Bridge) observe(ctx context.Context, ev serverEvent) {
 	}
 	_ = json.Unmarshal(ev.Data, &d)
 	follow := func(why string) {
+		b.mu.Lock()
+		b.selected = d.SessionID
+		b.mu.Unlock()
 		go func() {
 			if b.isRoot(ctx, d.SessionID) {
 				b.retarget(ctx, d.SessionID, why)
@@ -325,6 +343,9 @@ func (b *Bridge) observe(ctx context.Context, ev serverEvent) {
 	case "session.created":
 		b.mu.Lock()
 		b.roots[d.SessionID] = d.ParentID == ""
+		if d.ParentID == "" {
+			b.selected = d.SessionID
+		}
 		b.mu.Unlock()
 		if d.ParentID == "" {
 			b.retarget(ctx, d.SessionID, "created")
@@ -353,6 +374,9 @@ func (b *Bridge) observe(ctx context.Context, ev serverEvent) {
 		}
 	case "session.deleted":
 		b.mu.Lock()
+		if b.selected == d.SessionID {
+			b.selected = ""
+		}
 		if b.target == d.SessionID {
 			b.target = ""
 		}
