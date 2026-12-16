@@ -119,5 +119,60 @@ func newServer(c *manager.Client, opts *mcp.ServerOptions) *mcp.Server {
 			}
 			return nil, eventsOut{Events: out}, err
 		})
+	mcp.AddTool(s, mcpschema.Tool[protocol.ScheduleTaskRequest, protocol.Schedule]("schedule_task", "Schedule a new attributed turn in this OMP controller session. Supply run_at or cron and timezone. Busy or disconnected sessions queue work. Use list_scheduled_runs for occurrence IDs."+idemNote),
+		func(ctx context.Context, _ *mcp.CallToolRequest, in protocol.ScheduleTaskRequest) (*mcp.CallToolResult, protocol.Schedule, error) {
+			out, err := c.ScheduleTask(ctx, in)
+			return nil, out, err
+		})
+	mcp.AddTool(s, mcpschema.Tool[struct{}, protocol.Schedules]("list_schedules", "List your schedules."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, protocol.Schedules, error) {
+			out, err := c.ListSchedules(ctx)
+			return nil, out, err
+		})
+	mcp.AddTool(s, mcpschema.Tool[protocol.ScheduleRequest, protocol.Schedule]("get_schedule", "Get a schedule by schedule_id."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, in protocol.ScheduleRequest) (*mcp.CallToolResult, protocol.Schedule, error) {
+			out, err := c.GetSchedule(ctx, in)
+			return nil, out, err
+		})
+	mcp.AddTool(s, mcpschema.Tool[protocol.EditScheduleRequest, protocol.Schedule]("edit_schedule", "Change the series prompt or timing, preserving individual exceptions. For one occurrence use edit_scheduled_run or reschedule_run."+idemNote),
+		func(ctx context.Context, _ *mcp.CallToolRequest, in protocol.EditScheduleRequest) (*mcp.CallToolResult, protocol.Schedule, error) {
+			out, err := c.EditSchedule(ctx, in)
+			return nil, out, err
+		})
+	mcp.AddTool(s, mcpschema.Tool[protocol.PauseScheduleRequest, protocol.Schedule]("pause_schedule", "Pause or resume dispatch. Overdue runs are held until resumed."+idemNote),
+		func(ctx context.Context, _ *mcp.CallToolRequest, in protocol.PauseScheduleRequest) (*mcp.CallToolResult, protocol.Schedule, error) {
+			out, err := c.PauseSchedule(ctx, in)
+			return nil, out, err
+		})
+	mcp.AddTool(s, mcpschema.Tool[protocol.ListScheduledRunsRequest, protocol.ScheduledRuns]("list_scheduled_runs", "List scheduled occurrences, optionally filtered by schedule_id."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, in protocol.ListScheduledRunsRequest) (*mcp.CallToolResult, protocol.ScheduledRuns, error) {
+			out, err := c.ListScheduledRuns(ctx, in)
+			return nil, out, err
+		})
+	mcp.AddTool(s, mcpschema.Tool[protocol.ScheduledRunRequest, protocol.ScheduledRun]("get_scheduled_run", "Get one scheduled occurrence by run_id."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, in protocol.ScheduledRunRequest) (*mcp.CallToolResult, protocol.ScheduledRun, error) {
+			out, err := c.GetScheduledRun(ctx, in)
+			return nil, out, err
+		})
+	mcp.AddTool(s, mcpschema.Tool[protocol.EditScheduledRunRequest, protocol.ScheduledRun]("edit_scheduled_run", "Edit one pending occurrence's prompt without changing its series."+idemNote),
+		func(ctx context.Context, _ *mcp.CallToolRequest, in protocol.EditScheduledRunRequest) (*mcp.CallToolResult, protocol.ScheduledRun, error) {
+			out, err := c.EditScheduledRun(ctx, in)
+			return nil, out, err
+		})
+	mcp.AddTool(s, mcpschema.Tool[protocol.RescheduleRunRequest, protocol.ScheduledRun]("reschedule_run", "Move one pending occurrence without changing its series."+idemNote),
+		func(ctx context.Context, _ *mcp.CallToolRequest, in protocol.RescheduleRunRequest) (*mcp.CallToolResult, protocol.ScheduledRun, error) {
+			out, err := c.RescheduleRun(ctx, in)
+			return nil, out, err
+		})
+	mcp.AddTool(s, mcpschema.Tool[protocol.CancelScheduledRunRequest, protocol.ScheduledRun]("cancel_scheduled_run", "Cancel one pending occurrence without cancelling its series."+idemNote),
+		func(ctx context.Context, _ *mcp.CallToolRequest, in protocol.CancelScheduledRunRequest) (*mcp.CallToolResult, protocol.ScheduledRun, error) {
+			out, err := c.CancelScheduledRun(ctx, in)
+			return nil, out, err
+		})
+	mcp.AddTool(s, mcpschema.Tool[protocol.ScheduledRunRequest, protocol.ScheduledResult]("get_scheduled_result", "Read the actual stored OMP reply or terminal outcome. A reply is not proof of external actions or background completion. Never automatically repeat an ambiguous dispatch."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, in protocol.ScheduledRunRequest) (*mcp.CallToolResult, protocol.ScheduledResult, error) {
+			out, err := c.GetScheduledResult(ctx, in)
+			return nil, out, err
+		})
 	return s
 }

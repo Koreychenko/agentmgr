@@ -19,7 +19,8 @@ import (
 
 // Client talks to the manager's HTTP API over its unix socket.
 type Client struct {
-	http *http.Client
+	http       *http.Client
+	controller string
 }
 
 // NewClient creates a client for the socket at path.
@@ -29,6 +30,12 @@ func NewClient(socket string) *Client {
 		return d.DialContext(ctx, "unix", socket)
 	}}
 	return &Client{http: &http.Client{Transport: tr}}
+}
+
+// WithController binds the MCP connection to the receiver's private capability.
+// Never accept a controller selector in model-supplied arguments.
+func (c *Client) WithController(token string) *Client {
+	return &Client{http: c.http, controller: token}
 }
 
 // ErrManagerUnavailable is returned when the socket cannot be reached.
@@ -48,6 +55,9 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if c.controller != "" && strings.HasPrefix(path, "/v1/scheduler/") {
+		req.Header.Set("Authorization", "Bearer "+c.controller)
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return protocol.Errorf(ErrManagerUnavailable, "agentmgr manager is not reachable: %v", err)
