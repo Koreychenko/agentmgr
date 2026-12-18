@@ -82,7 +82,8 @@ func (b *Bridge) Run(ctx context.Context) error {
 	readErr := make(chan error, 1)
 	go func() { readErr <- b.read(ctx) }()
 	if _, err := b.call(ctx, "initialize", map[string]any{
-		"clientInfo": map[string]any{"name": "agentmgr", "version": "1"},
+		"clientInfo":   map[string]any{"name": "agentmgr", "version": "1"},
+		"capabilities": map[string]bool{"experimentalApi": true},
 	}); err != nil {
 		return fmt.Errorf("initialize: %w", err)
 	}

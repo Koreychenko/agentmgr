@@ -108,6 +108,8 @@ func (b *Bridge) Target() string {
 // done; it returns early if the OpenCode server's event stream cannot be
 // reached at all.
 func (b *Bridge) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	if b.HTTP == nil {
 		b.HTTP = &http.Client{}
 	}
