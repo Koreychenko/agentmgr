@@ -26,6 +26,7 @@ import (
 	"github.com/koreychenko/agentmgr/internal/manager"
 	"github.com/koreychenko/agentmgr/internal/mcpserver"
 	"github.com/koreychenko/agentmgr/internal/opencodectl"
+	"github.com/koreychenko/agentmgr/internal/protocol"
 	"github.com/koreychenko/agentmgr/receiver"
 )
 
@@ -91,12 +92,27 @@ func launchOMP(ctx context.Context, cfg config.Config, args []string) error {
 		return err
 	}
 	warnIfManagerDown(ctx, cfg)
+	// Scheduled occurrences run in the daemon, which gives each isolated OMP
+	// worker the extension itself; the controller needs no worker settings.
 	env := append(os.Environ(),
 		"AGENTMGR_BIN="+self,
 		"AGENTMGR_TOOLS=1",
 		"AGENTMGR_SOCKET="+cfg.ManagerSocket,
 	)
 	return execAgent(cfg.OMPBinary, append([]string{"-e", ext}, args...), env)
+}
+
+// controllerDir is the private registry of native controller sessions
+// (turnsched): their scheduler owner keys and registered project directories.
+func controllerDir(cfg config.Config) string {
+	return filepath.Join(filepath.Dir(cfg.DBPath), "controllers")
+}
+
+// nativeMCPArgs are the arguments of agentmgr's MCP server for a native
+// controller harness: its calls are bound to the calling native session.
+// No credential is passed; each session's key stays in controllerDir.
+func nativeMCPArgs(cfg config.Config, agent protocol.AgentType) []string {
+	return []string{"mcp", "-socket", cfg.ManagerSocket, "-native", string(agent), "-state", controllerDir(cfg)}
 }
 
 // printTools writes the controller instructions and tool definitions as JSON.
@@ -113,6 +129,26 @@ func printTools(ctx context.Context, cfg config.Config, w io.Writer) error {
 	return json.NewEncoder(w).Encode(map[string]any{"instructions": mcpserver.Instructions, "tools": tools})
 }
 
+// controllerCredential returns the scheduler capability. The OMP receiver
+// hands it over on an inherited pipe at fd 3 (AGENTMGR_CONTROLLER_FD=3), so
+// it never appears in argv or in an environment a model's shell inherits.
+// AGENTMGR_CONTROLLER remains for MCP server entries configured by hand.
+func controllerCredential() (string, error) {
+	if os.Getenv("AGENTMGR_CONTROLLER_FD") != "3" {
+		return os.Getenv("AGENTMGR_CONTROLLER"), nil
+	}
+	f := os.NewFile(3, "controller")
+	if f == nil {
+		return "", fmt.Errorf("AGENTMGR_CONTROLLER_FD=3 but fd 3 is not open")
+	}
+	defer f.Close()
+	key, err := io.ReadAll(io.LimitReader(f, 256))
+	if err != nil {
+		return "", fmt.Errorf("read controller credential: %w", err)
+	}
+	return strings.TrimSpace(string(key)), nil
+}
+
 // callTool runs one controller tool with JSON arguments from r and writes the
 // MCP CallToolResult as JSON.
 func callTool(ctx context.Context, cfg config.Config, name string, r io.Reader, w io.Writer) error {
@@ -123,7 +159,11 @@ func callTool(ctx context.Context, cfg config.Config, name string, r io.Reader, 
 	if socket := os.Getenv("AGENTMGR_SOCKET"); socket != "" {
 		cfg.ManagerSocket = socket
 	}
-	l, err := mcpserver.NewLocal(ctx, manager.NewClient(cfg.ManagerSocket).WithController(os.Getenv("AGENTMGR_CONTROLLER")))
+	controller, err := controllerCredential()
+	if err != nil {
+		return err
+	}
+	l, err := mcpserver.NewLocal(ctx, manager.NewClient(cfg.ManagerSocket).WithController(controller))
 	if err != nil {
 		return err
 	}
@@ -138,7 +178,11 @@ func callTool(ctx context.Context, cfg config.Config, name string, r io.Reader, 
 // launchClaude starts an interactive Claude Code session as the controller.
 // Tools come from agentmgr's MCP server (--mcp-config). Events are delivered by
 // asyncRewake hooks (--settings): a waiter armed at session start and after
-// every turn exits with code 2 when events arrive, which wakes the session.
+// every turn exits with code 2 when events or scheduled-run notices of the
+// current session arrive, which wakes the session; print launches (-p) get no
+// waiter, which would keep print mode from exiting. Synchronous hooks bind
+// each scheduler tool call to its session (see turnsched); the launch ID
+// tells this Claude process's hooks and MCP server apart from other ones.
 func launchClaude(ctx context.Context, cfg config.Config, args []string) error {
 	self, err := os.Executable()
 	if err != nil {
@@ -149,7 +193,7 @@ func launchClaude(ctx context.Context, cfg config.Config, args []string) error {
 		return err
 	}
 	mcpCfg, err := json.Marshal(map[string]any{"mcpServers": map[string]any{
-		"agentmgr": map[string]any{"command": self, "args": []string{"mcp", "-socket", cfg.ManagerSocket}},
+		"agentmgr": map[string]any{"command": self, "args": nativeMCPArgs(cfg, protocol.AgentClaude)},
 	}})
 	if err != nil {
 		return err
@@ -158,16 +202,18 @@ func launchClaude(ctx context.Context, cfg config.Config, args []string) error {
 	if err := writeIfChanged(mcpPath, mcpCfg, 0o600); err != nil {
 		return err
 	}
-	settings, err := claudeSettings(self)
+	printMode := claudePrintMode(args)
+	settings, err := claudeSettings(self, printMode)
 	if err != nil {
 		return err
 	}
-	settingsPath := filepath.Join(dir, "claude-settings.json")
+	settingsPath := filepath.Join(dir, claudeSettingsFile(printMode))
 	if err := writeIfChanged(settingsPath, settings, 0o600); err != nil {
 		return err
 	}
 	warnIfManagerDown(ctx, cfg)
-	return execAgent(cfg.ClaudeBinary, append([]string{"--mcp-config", mcpPath, "--settings", settingsPath}, args...), os.Environ())
+	env := append(withoutEnv(os.Environ(), "AGENTMGR_CLAUDE_LAUNCH"), "AGENTMGR_CLAUDE_LAUNCH="+protocol.NewID("launch"))
+	return execAgent(cfg.ClaudeBinary, append([]string{"--mcp-config", mcpPath, "--settings", settingsPath}, args...), env)
 }
 
 // launchCodex starts an interactive Codex session as the controller. Codex's
@@ -228,7 +274,7 @@ func launchCodex(ctx context.Context, cfg config.Config, args []string) error {
 	bctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
-		b := &codexctl.Bridge{Socket: sock, Manager: manager.NewClient(cfg.ManagerSocket), Log: log, OutageAfter: cfg.Timeouts.HostLoss.D()}
+		b := &codexctl.Bridge{Socket: sock, Manager: manager.NewClient(cfg.ManagerSocket), Log: log, OutageAfter: cfg.Timeouts.HostLoss.D(), StateDir: controllerDir(cfg)}
 		if err := b.Run(bctx); err != nil && bctx.Err() == nil {
 			log.Error("event bridge stopped", "err", err)
 		}
@@ -262,9 +308,9 @@ func codexOverrides(ctx context.Context, cfg config.Config, self string) ([]stri
 	toml := func(v any) string { b, _ := json.Marshal(v); return string(b) } // JSON strings/arrays are valid TOML values
 	out := []string{
 		"-c", "mcp_servers.agentmgr.command=" + toml(self),
-		"-c", "mcp_servers.agentmgr.args=" + toml([]string{"mcp", "-socket", cfg.ManagerSocket}),
+		"-c", "mcp_servers.agentmgr.args=" + toml(nativeMCPArgs(cfg, protocol.AgentCodex)),
 		"-c", "developer_instructions=" + toml(mcpserver.Instructions+
-			" Messages starting with \"[agentmgr background-worker event\" are delivered by agentmgr, not typed by the user."),
+			" Messages starting with \"[agentmgr background-worker event\" or \"[agentmgr scheduled result\" are delivered by agentmgr, not typed by the user."),
 	}
 	for _, t := range tools {
 		// The controller's own tools; worker permission requests still need resolve_permission.
@@ -311,7 +357,7 @@ func launchOpenCode(ctx context.Context, cfg config.Config, args []string) error
 	if err := writeIfChanged(instr, []byte(openCodeInstructions()), 0o600); err != nil {
 		return err
 	}
-	content, err := openCodeConfigContent(os.Getenv("OPENCODE_CONFIG_CONTENT"), self, cfg.ManagerSocket, instr)
+	content, err := openCodeConfigContent(os.Getenv("OPENCODE_CONFIG_CONTENT"), self, nativeMCPArgs(cfg, protocol.AgentOpenCode), instr)
 	if err != nil {
 		return err
 	}
@@ -360,7 +406,8 @@ func launchOpenCode(ctx context.Context, cfg config.Config, args []string) error
 	log.Info("opencode server up", "url", url, "dir", dir)
 	warnIfManagerDown(ctx, cfg)
 
-	b := &opencodectl.Bridge{URL: url, Password: password, Manager: manager.NewClient(cfg.ManagerSocket), Log: log, OutageAfter: cfg.Timeouts.HostLoss.D()}
+	b := &opencodectl.Bridge{URL: url, Password: password, Manager: manager.NewClient(cfg.ManagerSocket), Log: log, OutageAfter: cfg.Timeouts.HostLoss.D(),
+		StateDir: controllerDir(cfg), Dir: dir}
 	if tuiArgs, err = resolveOpenCodeSession(ctx, b, dir, tuiArgs); err != nil {
 		return err
 	}
@@ -570,14 +617,14 @@ func openCodeServerURL(stdout io.Reader, log io.Writer, timeout time.Duration) (
 // instructions file.
 func openCodeInstructions() string {
 	return "# agentmgr controller\n\n" + mcpserver.Instructions +
-		"\n\nMessages starting with \"[agentmgr background-worker event\" or \"[agentmgr manager\" are delivered by agentmgr, not typed by the user.\n"
+		"\n\nMessages starting with \"[agentmgr background-worker event\", \"[agentmgr scheduled result\" or \"[agentmgr manager\" are delivered by agentmgr, not typed by the user.\n"
 }
 
 // openCodeConfigContent is the OPENCODE_CONFIG_CONTENT for the controller's
-// server: agentmgr's MCP server with its tools offered directly and allowed,
-// and the controller instructions. A value the user already set is kept and
-// extended.
-func openCodeConfigContent(existing, self, socket, instructions string) (string, error) {
+// server: agentmgr's MCP server (self with mcpArgs) with its tools offered
+// directly and allowed, and the controller instructions. A value the user
+// already set is kept and extended.
+func openCodeConfigContent(existing, self string, mcpArgs []string, instructions string) (string, error) {
 	cfg := map[string]any{}
 	if strings.TrimSpace(existing) != "" {
 		if err := json.Unmarshal([]byte(existing), &cfg); err != nil {
@@ -618,7 +665,7 @@ func openCodeConfigContent(existing, self, socket, instructions string) (string,
 	}
 	servers["agentmgr"] = map[string]any{
 		"type":     "local",
-		"command":  []string{self, "mcp", "-socket", socket},
+		"command":  append([]string{self}, mcpArgs...),
 		"codemode": false,
 	}
 	instr, err := list("instructions")

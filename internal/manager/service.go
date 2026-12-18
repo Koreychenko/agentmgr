@@ -52,6 +52,8 @@ type Service struct {
 	// dismissTimeout overrides dismissWait (tests).
 	dismissTimeout time.Duration
 	cfgPath        string // passed to local handoff launchers
+	// sched holds the scheduled-attempt runners (replaced in tests).
+	sched schedHooks
 }
 
 // SetConfigPath records the manager's config file for local launchers.

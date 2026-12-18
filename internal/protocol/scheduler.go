@@ -76,7 +76,10 @@ type ScheduledRun struct {
 	Prompt     string `json:"prompt"`
 	State      string `json:"state"`
 	AttemptID  string `json:"attempt_id,omitempty"`
-	TurnID     string `json:"turn_id,omitempty"` // OMP custom-message entry, not a local turn index
+	// TurnID tags the admitted attempt ("<agent>-worker:<worker_session_id>").
+	// Scheduled runs never execute inside the controller's own transcript.
+	TurnID          string `json:"turn_id,omitempty"`
+	WorkerSessionID string `json:"worker_session_id,omitempty"` // native session of the isolated worker
 }
 
 type ScheduledRuns struct {
@@ -84,27 +87,67 @@ type ScheduledRuns struct {
 }
 
 type ScheduledResult struct {
-	RunID      string `json:"run_id"`
-	AttemptID  string `json:"attempt_id"`
-	TurnID     string `json:"turn_id,omitempty"`
-	Outcome    string `json:"outcome"`
-	Text       string `json:"text"`
-	Error      string `json:"error,omitempty"`
-	RecordedAt string `json:"recorded_at"`
+	RunID           string    `json:"run_id"`
+	ScheduleID      string    `json:"schedule_id"`
+	AttemptID       string    `json:"attempt_id"`
+	Agent           AgentType `json:"agent"` // harness of the isolated worker, the controller's own
+	TurnID          string    `json:"turn_id,omitempty"`
+	WorkerSessionID string    `json:"worker_session_id,omitempty"`
+	Prompt          string    `json:"prompt"` // the occurrence prompt this attempt's worker was given
+	Outcome         string    `json:"outcome"`
+	Text            string    `json:"text"`
+	Error           string    `json:"error,omitempty"`
+	RecordedAt      string    `json:"recorded_at"`
 }
 
-// ScheduledClaim is adapter-only. A fresh nonce generated before each
-// request lets a receiver identify its own grant even if the response drops.
-type ScheduledClaim struct {
-	AttemptID string `json:"attempt_id"`
+// ScheduleBinding names where an owner's scheduled attempts run: the
+// controller's own harness, each in a fresh saved session in Cwd. The daemon
+// launches them itself, so a closed controller does not delay execution.
+// The owner is the authenticated capability, never a field.
+type ScheduleBinding struct {
+	Agent      AgentType `json:"agent"`
+	Cwd        string    `json:"cwd"`
+	SessionDir string    `json:"session_dir,omitempty"`
 }
 
-// Adapter-only receipts. A dispatch grant is single-use, never replayed.
+// SchedulableAgent reports whether controllers of this harness can schedule
+// isolated same-harness work. Cline and Hermes controllers cannot.
+func SchedulableAgent(a AgentType) bool {
+	switch a {
+	case AgentOMP, AgentClaude, AgentCodex, AgentOpenCode:
+		return true
+	}
+	return false
+}
+
+// ValidateNativeSessionID accepts only one exact native session ID of a
+// schedulable harness: never a path, prefix, picker or CLI option.
+func ValidateNativeSessionID(a AgentType, id string) error {
+	if !SchedulableAgent(a) {
+		return Errorf(ErrCapabilityUnsupported, "%s controllers cannot schedule work", a)
+	}
+	if id == "" {
+		return Errorf(ErrInvalidArgument, "native session id is required")
+	}
+	return ValidateResume(a, id)
+}
+
+// WorkerTurn tags an attempt run by the isolated worker session with this
+// native ID. OMP keeps its original "omp-worker:<uuid>" form.
+func WorkerTurn(a AgentType, workerSessionID string) string {
+	return string(a) + "-worker:" + workerSessionID
+}
+
+// ScheduledReceipt is the daemon-internal outcome of one attempt. Workers
+// supply Outcome, Text and Error; the daemon fills the identifiers from the
+// claimed run and the admitted native session. Outcomes: replied, no_text,
+// failed, interrupted, ambiguous. A claimed attempt is never replayed.
 type ScheduledReceipt struct {
-	RunID     string `json:"run_id"`
-	AttemptID string `json:"attempt_id"`
-	TurnID    string `json:"turn_id,omitempty"`
-	Outcome   string `json:"outcome"`
-	Text      string `json:"text,omitempty"`
-	Error     string `json:"error,omitempty"`
+	RunID           string `json:"run_id"`
+	AttemptID       string `json:"attempt_id"`
+	TurnID          string `json:"turn_id,omitempty"`
+	WorkerSessionID string `json:"worker_session_id,omitempty"`
+	Outcome         string `json:"outcome"`
+	Text            string `json:"text,omitempty"`
+	Error           string `json:"error,omitempty"`
 }

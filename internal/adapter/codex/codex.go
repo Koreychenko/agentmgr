@@ -84,6 +84,9 @@ type rpcError struct {
 }
 
 func start(ctx context.Context, binary string, args []string, spec adapter.StartSpec) (*worker, error) {
+	if err := spec.CheckScheduled(); err != nil {
+		return nil, err
+	}
 	cmd := exec.Command(binary, append([]string{"app-server"}, args...)...)
 	if spec.ResumeSessionID != "" {
 		// thread/resume cannot register dynamicTools on a terminal thread.
@@ -100,6 +103,10 @@ func start(ctx context.Context, binary string, args []string, spec adapter.Start
 	}
 	cmd.Dir = spec.Cwd
 	cmd.Env = append(os.Environ(), "AGENTMGR_WORKER=1", "AGENTMGR_SESSION_ID="+spec.SessionID, "NO_COLOR=1") // plain stderr for crash details
+	if spec.Scheduled {
+		cmd.Env = adapter.ScheduledEnv(os.Environ(), spec.ScheduledRunID, "NO_COLOR=1")
+		cmd.SysProcAttr = adapter.ScheduledProcAttr()
+	}
 	p, err := adapter.StartProc(cmd)
 	if err != nil {
 		return nil, fmt.Errorf("start codex: %w", err)
@@ -122,9 +129,13 @@ func start(ctx context.Context, binary string, args []string, spec adapter.Start
 	}
 	method := "thread/start"
 	params := map[string]any{"cwd": spec.Cwd, "developerInstructions": workerInstructions}
-	if spec.ResumeSessionID == "" {
+	switch {
+	case spec.Scheduled:
+		// A fresh saved thread without controller tools: nobody can answer.
+		params["developerInstructions"] = adapter.ScheduledInstructions
+	case spec.ResumeSessionID == "":
 		params["dynamicTools"] = dynamicTools()
-	} else {
+	default:
 		method = "thread/resume"
 		params["threadId"] = spec.ResumeSessionID
 		params["excludeTurns"] = true
@@ -150,6 +161,12 @@ func start(ctx context.Context, binary string, args []string, spec adapter.Start
 	w.threadID, w.model = ts.Thread.ID, ts.Model
 	w.mu.Unlock()
 	w.usage.SetModel(ts.Model)
+	if spec.Scheduled {
+		// Admitted before any turn exists: no work runs without a stored ID.
+		if err := spec.Admit(ts.Thread.ID); err != nil {
+			return fail("admit", err)
+		}
+	}
 	w.em.Emit(adapter.Event{Kind: adapter.Ready, NativeSessionID: ts.Thread.ID})
 	if spec.Prompt == "" && spec.ResumeSessionID != "" {
 		return w, nil // returning after a manual takeover: wait for the next message

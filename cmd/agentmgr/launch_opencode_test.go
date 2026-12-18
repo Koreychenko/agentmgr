@@ -16,7 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/koreychenko/agentmgr/internal/config"
 	"github.com/koreychenko/agentmgr/internal/opencodectl"
+	"github.com/koreychenko/agentmgr/internal/protocol"
 )
 
 func TestOpenCodeTUIArgs(t *testing.T) {
@@ -91,16 +93,22 @@ func TestResolveOpenCodeSession(t *testing.T) {
 }
 
 func TestOpenCodeConfigContent(t *testing.T) {
-	got, err := openCodeConfigContent("", "/bin/agentmgr", "/run/m.sock", "/c/instr.md")
+	conf := config.Default()
+	conf.ManagerSocket, conf.DBPath = "/run/m.sock", "/data/agentmgr/manager.db"
+	got, err := openCodeConfigContent("", "/bin/agentmgr", nativeMCPArgs(conf, protocol.AgentOpenCode), "/c/instr.md")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if strings.Contains(got, "AGENTMGR_CONTROLLER") {
+		t.Fatal("a controller credential reached the OpenCode config")
 	}
 	var cfg map[string]any
 	if err := json.Unmarshal([]byte(got), &cfg); err != nil {
 		t.Fatal(err)
 	}
 	srv := cfg["mcp"].(map[string]any)["servers"].(map[string]any)["agentmgr"].(map[string]any)
-	if srv["type"] != "local" || srv["codemode"] != false || !reflect.DeepEqual(srv["command"], []any{"/bin/agentmgr", "mcp", "-socket", "/run/m.sock"}) {
+	want := []any{"/bin/agentmgr", "mcp", "-socket", "/run/m.sock", "-native", "opencode", "-state", "/data/agentmgr/controllers"}
+	if srv["type"] != "local" || srv["codemode"] != false || !reflect.DeepEqual(srv["command"], want) {
 		t.Fatalf("server %v", srv)
 	}
 	if !reflect.DeepEqual(cfg["instructions"], []any{"/c/instr.md"}) {
@@ -111,7 +119,7 @@ func TestOpenCodeConfigContent(t *testing.T) {
 	}
 
 	// The user's own value is kept and extended.
-	got, err = openCodeConfigContent(`{"model":"a/b","instructions":["mine.md"],"permissions":[{"action":"shell","resource":"*","effect":"ask"}],"mcp":{"servers":{"other":{"type":"remote","url":"https://x"}}}}`, "/a", "/s", "/i.md")
+	got, err = openCodeConfigContent(`{"model":"a/b","instructions":["mine.md"],"permissions":[{"action":"shell","resource":"*","effect":"ask"}],"mcp":{"servers":{"other":{"type":"remote","url":"https://x"}}}}`, "/a", []string{"mcp"}, "/i.md")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +131,7 @@ func TestOpenCodeConfigContent(t *testing.T) {
 		t.Fatalf("merged %s", got)
 	}
 	for _, bad := range []string{`{"model":`, `{"instructions":"x"}`, `{"mcp":[]}`} {
-		if _, err := openCodeConfigContent(bad, "/a", "/s", "/i"); err == nil {
+		if _, err := openCodeConfigContent(bad, "/a", []string{"mcp"}, "/i"); err == nil {
 			t.Errorf("accepted %s", bad)
 		}
 	}

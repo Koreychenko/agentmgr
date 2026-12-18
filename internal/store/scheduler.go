@@ -27,15 +27,37 @@ CREATE TABLE IF NOT EXISTS scheduled_runs (
  nominal INTEGER NOT NULL, due INTEGER NOT NULL, prompt TEXT NOT NULL,
  custom_prompt INTEGER NOT NULL DEFAULT 0, moved INTEGER NOT NULL DEFAULT 0,
  state TEXT NOT NULL DEFAULT 'pending', attempt TEXT NOT NULL DEFAULT '', turn TEXT NOT NULL DEFAULT '',
+ worker TEXT NOT NULL DEFAULT '', agent TEXT NOT NULL DEFAULT '',
  UNIQUE(schedule,nominal)
 );
 CREATE INDEX IF NOT EXISTS scheduled_due ON scheduled_runs(due) WHERE state='pending';
 CREATE INDEX IF NOT EXISTS scheduled_active ON scheduled_runs(schedule) WHERE state IN ('dispatching','admitted');
 CREATE TABLE IF NOT EXISTS scheduled_results (
  run TEXT PRIMARY KEY REFERENCES scheduled_runs(id), outcome TEXT NOT NULL,
- text TEXT NOT NULL, error TEXT NOT NULL, recorded_at TEXT NOT NULL
+ text TEXT NOT NULL, error TEXT NOT NULL, recorded_at TEXT NOT NULL,
+ prompt TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS schedule_bindings (
+ owner TEXT PRIMARY KEY, agent TEXT NOT NULL, cwd TEXT NOT NULL,
+ session_dir TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS scheduled_notices (
+ run TEXT PRIMARY KEY REFERENCES scheduled_runs(id), owner TEXT NOT NULL,
+ taken INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS scheduled_notices_open ON scheduled_notices(owner) WHERE taken=0;
+CREATE TABLE IF NOT EXISTS scheduled_worker_keys (
+ digest TEXT PRIMARY KEY, owner TEXT NOT NULL, run TEXT NOT NULL,
+ active INTEGER NOT NULL DEFAULT 1
 );
 `
+
+// Columns added after the first scheduler release; see addColumns. A run
+// claimed before agent existed was claimed by an OMP receiver.
+var (
+	scheduledRunColumns    = [][2]string{{"worker", "TEXT NOT NULL DEFAULT ''"}, {"agent", "TEXT NOT NULL DEFAULT ''"}}
+	scheduledResultColumns = [][2]string{{"prompt", "TEXT NOT NULL DEFAULT ''"}}
+)
 
 // ScheduleCommand stores successful mutations and their replay response in
 // the same SQLite transaction. Scope both the key and the digest by owner.

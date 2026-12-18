@@ -142,6 +142,23 @@ El supervisor envía una instantánea como máximo cada cinco segundos y antes d
 
 `get_quota` consulta cada equipo con `omp usage --json` para todas las cuentas conectadas a OMP y con `account/rateLimits/read` en un `codex app-server` temporal para la cuenta de Codex CLI. Indica el porcentaje consumido y la hora de reinicio de cada periodo. Descarta correos electrónicos, identificadores de cuenta y mensajes de error de autenticación. Fuera de OMP no se puede consultar por código la cuota de suscripción de Claude Code.
 
+### Ejecuciones programadas
+
+En una sesión guardada de `agentmgr omp`, `agentmgr claude`, `agentmgr codex`
+o `agentmgr opencode`, usa `schedule_task` con `command_id`, `prompt` y
+`run_at` (RFC 3339) o bien `cron` y `timezone`. El gestor abre una sesión
+local independiente del mismo tipo en el directorio del proyecto, sin el
+historial del controlador. Cerrar el terminal no detiene la tarea; para
+pausar nuevos inicios usa `pause_schedule`. El servicio debe seguir activo
+y tener acceso al ejecutable, su entorno y las credenciales.
+
+Al reanudar la sesión original recibirás un aviso. Consulta el resultado con
+`get_scheduled_result` y `run_id`; incluye `attempt_id` y, si está disponible,
+el ID nativo `worker_session_id`. Antes de repetir un intento `ambiguous`,
+comprueba su historial y sus efectos. Tras actualizar, reabre una vez los
+controladores OMP existentes desde el directorio original con el nuevo
+`agentmgr omp --resume <id>` para vincular sus tareas.
+
 ## Cómo funciona
 
 ### Preguntas

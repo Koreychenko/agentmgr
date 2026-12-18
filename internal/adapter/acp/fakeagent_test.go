@@ -15,6 +15,9 @@ import (
 // ACP_FAKE_MODE selects handshake variants; the prompt text selects a turn.
 func fakeAgent() {
 	mode := os.Getenv("ACP_FAKE_MODE")
+	if p := os.Getenv("ACP_FAKE_ENVLOG"); p != "" {
+		_ = os.WriteFile(p, []byte(strings.Join(os.Environ(), "\n")), 0o600)
+	}
 	logf, _ := os.OpenFile(os.Getenv("ACP_FAKE_LOG"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	var wmu sync.Mutex
 	out := func(v any) {

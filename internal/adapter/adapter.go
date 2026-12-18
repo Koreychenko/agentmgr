@@ -9,6 +9,8 @@ import (
 	"errors"
 	"io"
 	"os/exec"
+	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -82,6 +84,61 @@ type StartSpec struct {
 	SupervisorSocket string
 	// SelfBinary is the path of the agentmgr binary (for worker-tools).
 	SelfBinary string
+
+	// Scheduled starts an isolated, unattended worker for a scheduled run:
+	// always a fresh native session (ResumeSessionID must be empty, Prompt
+	// set), no worker-tools, no hooks and no supervisor session behind it.
+	// Nobody can answer it: the caller denies every permission request and
+	// closes every question it raises. SessionID, SupervisorSocket and
+	// SelfBinary are ignored.
+	Scheduled bool
+	// ScheduledRunID is exposed to a scheduled worker as
+	// AGENTMGR_SCHEDULE_RUN_ID (not a credential).
+	ScheduledRunID string
+	// Admit, for a scheduled worker, receives the native session ID once it
+	// is known and before the prompt is delivered (before the process starts
+	// when the adapter chooses the ID itself). An error aborts the start: the
+	// worker is killed and the prompt is never sent.
+	Admit func(nativeSessionID string) error
+}
+
+// CheckScheduled validates the scheduled-mode fields of spec.
+func (s StartSpec) CheckScheduled() error {
+	if !s.Scheduled {
+		return nil
+	}
+	switch {
+	case s.ResumeSessionID != "":
+		return errors.New("a scheduled worker always starts a fresh session")
+	case s.Prompt == "":
+		return errors.New("a scheduled worker needs a prompt")
+	case s.Admit == nil:
+		return errors.New("a scheduled worker needs an admission callback")
+	}
+	return nil
+}
+
+// ScheduledInstructions tell an unattended scheduled worker how to behave.
+const ScheduledInstructions = "You run unattended as a scheduled task in a fresh session. " +
+	"Nobody is watching and nobody can answer questions or approve requests: do not ask for input; " +
+	"permission requests that need approval are denied. Do the task as far as you can on your own, " +
+	"then end with a final message that reports the result (or why the task could not be done)."
+
+// ScheduledEnv is the environment of a scheduled worker: the supervisor's
+// own, without any AGENTMGR_* variable (no controller credential, socket or
+// session may leak into it), plus its run ID.
+func ScheduledEnv(base []string, runID string, extra ...string) []string {
+	env := make([]string, 0, len(base)+len(extra)+1)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "AGENTMGR_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	if runID != "" {
+		env = append(env, "AGENTMGR_SCHEDULE_RUN_ID="+runID)
+	}
+	return append(env, extra...)
 }
 
 // ErrUnsupported marks a capability the adapter does not implement.
@@ -127,9 +184,24 @@ type Proc struct {
 	exited chan struct{}
 }
 
-// StartProc starts cmd in its own process group.
+// ScheduledProcAttr makes a scheduled worker die with the supervisor instead
+// of running on unobserved (see StartProc).
+func ScheduledProcAttr() *syscall.SysProcAttr {
+	return &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+}
+
+// StartProc starts cmd in its own process group, keeping other attributes
+// already set on cmd (such as ScheduledProcAttr's).
 func StartProc(cmd *exec.Cmd) (*Proc, error) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.Setpgid = true
+	if cmd.SysProcAttr.Pdeathsig != 0 {
+		// Pdeathsig follows the forking thread; keep it for the start.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err

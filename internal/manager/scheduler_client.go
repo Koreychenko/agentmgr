@@ -57,6 +57,22 @@ func (c *Client) CancelScheduledRun(ctx context.Context, in protocol.CancelSched
 	return
 }
 
+// BindSchedule records where this controller's scheduled attempts run: its
+// own harness, in fresh saved sessions in b.Cwd. Rebinding updates the
+// location; the harness of a controller never changes.
+func (c *Client) BindSchedule(ctx context.Context, b protocol.ScheduleBinding) error {
+	return c.do(ctx, http.MethodPost, "/v1/scheduler/bind", b, &protocol.OK{})
+}
+
+// TakeNotice consumes this controller's oldest undelivered result notice, with
+// Text and Error bounded. It is consumed before the response is sent, so never
+// retry an uncertain call: get_scheduled_result still has the full result.
+// The zero value means there is none.
+func (c *Client) TakeNotice(ctx context.Context) (out protocol.ScheduledResult, err error) {
+	err = c.do(ctx, http.MethodPost, "/v1/scheduler/take_notice", struct{}{}, &out)
+	return
+}
+
 func (c *Client) GetScheduledResult(ctx context.Context, in protocol.ScheduledRunRequest) (out protocol.ScheduledResult, err error) {
 	err = c.do(ctx, http.MethodPost, "/v1/scheduler/get_scheduled_result", in, &out)
 	return

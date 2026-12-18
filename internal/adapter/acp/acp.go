@@ -96,12 +96,13 @@ type permReq struct {
 }
 
 type worker struct {
-	prof     Profile
-	proc     *adapter.Proc
-	em       *adapter.Emitter
-	usage    adapter.UsageTracker
-	tools    bool // worker-tools are attached
-	steering bool // the agent accepts _session/steering (OpenCode's extension)
+	prof      Profile
+	proc      *adapter.Proc
+	em        *adapter.Emitter
+	usage     adapter.UsageTracker
+	tools     bool // worker-tools are attached
+	scheduled bool // an unattended scheduled worker (adapter.StartSpec.Scheduled)
+	steering  bool // the agent accepts _session/steering (OpenCode's extension)
 
 	// sendMu orders writing a session/prompt against Interrupt, so a cancel
 	// never reaches the agent between two turns of one run and gets lost.
@@ -141,9 +142,16 @@ func startWorker(ctx context.Context, binary string, prof Profile, spec adapter.
 	if name == "" {
 		name = "acp agent"
 	}
+	if err := spec.CheckScheduled(); err != nil {
+		return nil, err
+	}
 	cmd := exec.Command(binary, prof.Args...)
 	cmd.Dir = spec.Cwd
 	env := append(os.Environ(), "AGENTMGR_WORKER=1", "AGENTMGR_SESSION_ID="+spec.SessionID, "NO_COLOR=1")
+	if spec.Scheduled {
+		env = adapter.ScheduledEnv(os.Environ(), spec.ScheduledRunID, "NO_COLOR=1")
+		cmd.SysProcAttr = adapter.ScheduledProcAttr()
+	}
 	if prof.Env != nil {
 		env = prof.Env(env)
 	}
@@ -154,7 +162,8 @@ func startWorker(ctx context.Context, binary string, prof Profile, spec adapter.
 	}
 	w := &worker{prof: prof, proc: p, em: adapter.NewEmitter(), pending: map[string]func(rpcMessage){},
 		active: map[string]bool{}, perms: map[string]*permReq{}, elicits: map[string]*elicitation{}, children: map[string]bool{}}
-	w.tools = prof.WorkerTools && spec.SelfBinary != "" && spec.SupervisorSocket != ""
+	w.tools = prof.WorkerTools && spec.SelfBinary != "" && spec.SupervisorSocket != "" && !spec.Scheduled
+	w.scheduled = spec.Scheduled
 	go w.read()
 
 	fail := func(step string, err error) (*worker, error) {
@@ -263,6 +272,12 @@ func startWorker(ctx context.Context, binary string, prof Profile, spec adapter.
 			}); err != nil {
 				return fail("disabling auto_approve", err)
 			}
+		}
+	}
+	if spec.Scheduled {
+		// Admitted before the first prompt: no work runs without a stored ID.
+		if err := spec.Admit(sn.SessionID); err != nil {
+			return fail("admit", err)
 		}
 	}
 	w.em.Emit(adapter.Event{Kind: adapter.Ready, NativeSessionID: sn.SessionID})
@@ -385,7 +400,10 @@ func (w *worker) Send(ctx context.Context, text string, d protocol.DeliveryPolic
 	if !w.instructed {
 		w.instructed = true
 		ins := instructionsWithoutTools
-		if w.tools {
+		switch {
+		case w.scheduled:
+			ins = adapter.ScheduledInstructions
+		case w.tools:
 			ins = instructionsWithTools
 		}
 		text = ins + "\n\n" + text

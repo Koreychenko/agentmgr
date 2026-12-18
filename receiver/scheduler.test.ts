@@ -1,307 +1,289 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import receiver from "./agentmgr-receiver";
+import receiver, { describeNotice, RESULT_PREVIEW, WORKER_EXCLUDED_TOOLS, type Notice } from "./agentmgr-receiver";
 
 const roots: string[] = [];
 afterEach(() => { for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 async function until(condition: () => boolean) {
-  for (let i = 0; i < 200 && !condition(); i++) await setImmediate();
+  for (let i = 0; i < 300 && !condition(); i++) await setImmediate();
   expect(condition()).toBe(true);
 }
 
+async function settle(rounds = 50) {
+  for (let i = 0; i < rounds; i++) await setImmediate();
+}
+
+type Sent = { msg: { attribution: string; customType: string; content: string; details: Record<string, unknown> }; opts: object };
+
+function notice(run: string, extra: Partial<Notice> = {}): Notice {
+  return {
+    run_id: run, attempt_id: `attempt_${run}`, turn_id: `omp-worker:w_${run}`, worker_session_id: `w_${run}`,
+    schedule_id: "sch", agent: "omp", prompt: "secret task prompt", outcome: "replied", text: `result of ${run}`,
+    recorded_at: "2026-12-18T00:00:00Z", ...extra,
+  };
+}
+
+// A fake manager with the bind and take_notice rules: notices are queued per
+// authenticated identity and consumed atomically by the request that takes them.
 function harness() {
-  const grant = { schedule_id: "sch", run_id: "run", attempt_id: "", prompt: "Recall the code" };
   const stateDir = mkdtempSync(join(tmpdir(), "agentmgr-"));
   roots.push(stateDir);
-  type Message = { attribution: string; customType: string; details: typeof grant };
-  const branch: object[] = [];
-  const sent: Array<{ msg: Message; opts: object }> = [];
-  const receipts: Array<{ outcome: string; text?: string }> = [];
+  const sent: Sent[] = [];
+  const binds: Array<{ token: string; body: Record<string, unknown> }> = [];
+  const paths: string[] = [];
+  const queues = new Map<string, Notice[]>();
   const keys = new Map<string, string>();
   const state = {
-    session: "original", created: "first", idle: false, claims: 0, clock: 0, offline: false, pending: true,
-    inflight: false, duplicate: false, busyAtGrant: false, claimBarrier: undefined as Promise<void> | undefined,
-    elsewhere: false, rejected: 0, dropClaim: false,
+    session: "original", created: "first", elsewhere: false, offline: false, rejected: 0,
+    bindFailures: 0, takes: 0, takeBarrier: undefined as Promise<void> | undefined,
+    sendFails: false, sendAttempts: 0,
   };
   const ctx = {
-    agent: { kind: "main" }, isIdle: () => state.idle, hasPendingMessages: () => false,
+    agent: { kind: "main" },
     sessionManager: {
-      getSessionId: () => state.session, getSessionFile: () => "test.jsonl", getBranch: () => branch,
+      getSessionId: () => state.session, getSessionFile: () => "/sessions/project/test.jsonl", getBranch: () => [],
       getHeader: () => ({ timestamp: state.created }), isOwnedElsewhere: () => state.elsewhere,
     },
   };
   const handlers: Record<string, Function> = {};
   const pi = {
     on(name: string, handler: Function) { handlers[name] = handler; },
-    sendMessage(msg: Message, opts: object) { sent.push({ msg, opts }); },
+    sendMessage(msg: Sent["msg"], opts: object) {
+      state.sendAttempts++;
+      if (state.sendFails) throw new Error("OMP refused the follow-up");
+      sent.push({ msg, opts });
+    },
   };
+  const journal = () => state.created === "first" ? state.session : state.created;
   const fetch = async (url: string, init: RequestInit) => {
     if (url.endsWith("/stream")) return new Response(new ReadableStream());
-    const token = new Headers(init.headers).get("authorization")!;
-    if (url.endsWith("/inflight")) {
-      const journal = state.created === "first" ? state.session : state.created;
-      if (keys.has(journal)) expect(token).toBe(keys.get(journal)!);
-      keys.set(journal, token);
-      return Response.json(state.inflight && token === keys.get("original") ? grant : {});
-    }
-    if (url.endsWith("/claim")) {
-      state.claims++;
-      if ((state.pending || state.duplicate) && token === keys.get("original")) {
-        if (!state.duplicate) grant.attempt_id = JSON.parse(String(init.body)).attempt_id;
-        state.pending = false;
-        state.inflight = true;
-        if (state.busyAtGrant) state.idle = false;
-        if (state.claimBarrier) await state.claimBarrier;
-        if (state.dropClaim) {
-          state.dropClaim = false;
-          throw new Error("claim response lost after commit");
-        }
-        return Response.json(grant);
-      }
-      return Response.json({});
-    }
+    paths.push(new URL(url).pathname);
+    const auth = new Headers(init.headers).get("authorization")!;
+    expect(auth).toMatch(/^Bearer [0-9a-f]{64}$/);
+    const token = auth.slice("Bearer ".length);
+    if (keys.has(journal())) expect(token).toBe(keys.get(journal())!);
+    keys.set(journal(), token);
+    expect(init.signal?.aborted).toBe(false);
     if (state.offline) {
       state.rejected++;
       throw new Error("offline");
     }
-    const receipt = JSON.parse(String(init.body));
-    receipts.push(receipt);
-    state.inflight = receipt.outcome === "admitted";
-    if (receipt.outcome === "deferred") state.pending = true;
-    return Response.json({ ok: true });
+    const body = JSON.parse(String(init.body));
+    if (url.endsWith("/v1/scheduler/bind")) {
+      if (state.bindFailures > 0) {
+        state.bindFailures--;
+        return new Response("unavailable", { status: 503 });
+      }
+      binds.push({ token, body });
+      return Response.json({});
+    }
+    if (url.endsWith("/v1/scheduler/take_notice")) {
+      expect(body).toEqual({});
+      state.takes++;
+      const next = queues.get(token)?.shift(); // consumed before the response is sent
+      if (state.takeBarrier) await state.takeBarrier;
+      return Response.json(next ?? {});
+    }
+    return new Response("unexpected", { status: 404 });
+  };
+  const queue = (journalId: string, ...items: Notice[]) => {
+    const token = keys.get(journalId)!;
+    queues.set(token, [...(queues.get(token) ?? []), ...items]);
   };
   // Only the event and delivery subset of the extension API is needed here.
   const api = pi as unknown as Parameters<typeof receiver>[0];
-  receiver(api, { fetch, stateDir, now: () => state.clock, sleep: async () => { await setImmediate(); } });
-  const emit = (type: string, data = {}) => handlers[type]({ type, ...data }, ctx);
-  function admit(delayed = false, competing = false) {
-    const msg = sent[0].msg;
-    emit("agent_start");
-    emit("turn_start", { turnIndex: 0 });
-    if (competing) emit("message_end", { message: { role: "user" } });
-    const entry = { type: "custom_message", id: "stable-entry", customType: msg.customType, details: msg.details };
-    if (!delayed) branch.push(entry);
-    emit("message_end", { message: { ...msg, role: "custom" } });
-    return () => { if (delayed) branch.push(entry); };
-  }
-  function end(stopReason: string, text: string, turnIndex = 0) {
-    const message = { role: "assistant", stopReason, content: [{ type: "thinking", thinking: "private" }, { type: "text", text }] };
-    emit("turn_end", { turnIndex, message });
-    emit("agent_end", { messages: [...branch, message] });
-  }
-  return { emit, admit, end, state, sent, keys, receipts, start: () => emit("session_start"), stop: () => emit("session_shutdown") };
+  receiver(api, { fetch, stateDir, cwd: "/project", now: () => 0, sleep: async () => { await setImmediate(); } });
+  return {
+    state, sent, binds, paths, keys, queues, handlers, stateDir, queue,
+    start: () => handlers.session_start({ type: "session_start" }, ctx), stop: () => handlers.session_shutdown({ type: "session_shutdown" }, ctx),
+  };
 }
 
-test("busy and disconnected work waits for the same controller, unrelated history never supplies an answer", async () => {
+test("the session only binds its private identity; it never claims, runs or receipts scheduled work", async () => {
+  const h = harness();
+  await h.start();
+  await until(() => h.binds.length === 1 && h.state.takes > 2);
+  expect(h.binds[0].body).toEqual({ agent: "omp", cwd: "/project", session_dir: "/sessions/project" });
+  const key = h.keys.get("original")!;
+  expect(h.binds[0].token).toBe(key);
+  expect(new Set(h.paths)).toEqual(new Set(["/v1/scheduler/bind", "/v1/scheduler/take_notice"]));
+  // Nothing observes or joins the parent's loop.
+  for (const event of ["agent_start", "turn_start", "message_end", "turn_end", "agent_end"]) expect(h.handlers[event]).toBeUndefined();
+  expect(h.sent).toHaveLength(0);
+  await h.stop();
+  // Resuming the same journal reuses the same scoped key and binds again.
+  await h.start();
+  await until(() => h.binds.length === 2);
+  expect(h.binds[1].token).toBe(key);
+  await h.stop();
+});
+
+test("results stored while the session was closed arrive once on return, as bounded agent follow-ups", async () => {
   const h = harness();
   await h.start();
   await until(() => h.keys.has("original"));
-  expect(h.state.claims).toBe(0);
   await h.stop();
+  // The daemon ran these while the controller was gone.
+  h.queue("original", notice("run_1", { text: "x".repeat(RESULT_PREVIEW * 3) }),
+    notice("run_2", { outcome: "failed", text: "", error: "worker exited 2: " + "e".repeat(5000) }));
+  await h.start();
+  await until(() => h.sent.length === 2);
+  const [first, second] = h.sent;
+  expect(first.opts).toEqual({ deliverAs: "followUp", triggerTurn: true });
+  expect(first.msg).toMatchObject({ attribution: "agent", customType: "agentmgr-scheduled-result" });
+  expect(first.msg.details).toEqual({ run_id: "run_1", attempt_id: "attempt_run_1", worker_session_id: "w_run_1", schedule_id: "sch", outcome: "replied" });
+  for (const { msg } of h.sent) {
+    expect(msg.content.length).toBeLessThan(RESULT_PREVIEW + 1500);
+    expect(msg.content).not.toContain("secret task prompt");
+  }
+  expect(first.msg.content).toContain("run run_1 · attempt attempt_run_1 · worker w_run_1");
+  expect(first.msg.content).toContain('get_scheduled_result(run_id="run_1")');
+  expect(second.msg.details.outcome).toBe("failed");
+  expect(second.msg.content).toContain("Error: worker exited 2");
+  const takes = h.state.takes;
+  await until(() => h.state.takes > takes + 3);
+  expect(h.sent).toHaveLength(2);
+  await h.stop();
+  await h.start();
+  await settle(100);
+  expect(h.sent).toHaveLength(2);
+  await h.stop();
+});
+
+test("notices are taken only by their own live session", async () => {
+  const h = harness();
+  await h.start();
+  await until(() => h.keys.has("original"));
+  await h.stop();
+  h.queue("original", notice("run_1"));
+  // Another session has its own identity and sees nothing of the original.
   h.state.session = "other";
-  h.state.idle = true;
   await h.start();
-  await until(() => h.state.claims > 0);
+  await until(() => h.keys.has("other") && h.state.takes > 2);
   expect(h.keys.get("other")).not.toBe(h.keys.get("original"));
-  expect(h.sent).toHaveLength(0);
   await h.stop();
+  // The original journal opened elsewhere neither binds nor takes.
   h.state.session = "original";
-  await h.start();
-  await until(() => h.sent.length === 1);
-  expect(h.sent[0].msg.attribution).toBe("agent");
-  expect(h.sent[0].opts).toEqual({ triggerTurn: true, deliverAs: "followUp" });
-  h.emit("agent_start");
-  h.emit("turn_start", { turnIndex: 0 });
-  h.end("stop", "unrelated");
-  expect(h.receipts).toHaveLength(0);
-  const publish = h.admit(true);
-  publish();
-  await until(() => h.receipts.length === 1);
-  expect(h.receipts[0]).toMatchObject({ outcome: "admitted", turn_id: "stable-entry" });
-  h.emit("turn_end", { turnIndex: 0, message: { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "intermediate" }] } });
-  h.emit("turn_start", { turnIndex: 1 });
-  h.state.duplicate = true;
-  h.end("stop", "actual\n".repeat(5000), 1);
-  h.emit("agent_start");
-  h.emit("turn_start", { turnIndex: 0 });
-  h.end("stop", "later unrelated");
-  const claims = h.state.claims;
-  await until(() => h.state.claims > claims + 1);
-  expect(h.sent).toHaveLength(1);
-  expect(h.receipts.at(-1)).toEqual({ outcome: "replied", run_id: "run", attempt_id: h.sent[0].msg.details.attempt_id, turn_id: "stable-entry", text: "actual\n".repeat(5000) });
-  await h.stop();
-});
-
-for (const [stop, outcome] of [["stop", "no_text"], ["error", "failed"], ["aborted", "interrupted"]]) {
-  test(`OMP ${outcome} is distinct from a reply`, async () => {
-    const h = harness();
-    h.state.idle = true;
-    await h.start();
-    await until(() => h.sent.length === 1);
-    h.admit();
-    h.end(stop, "");
-    await until(() => h.receipts.at(-1)?.outcome === outcome);
-    expect(h.receipts.at(-1)?.text).toBe("");
-    await h.stop();
-  });
-}
-
-test("losing the idle race defers before submission and recovers a failed deferral", async () => {
-  const h = harness();
-  h.state.busyAtGrant = h.state.offline = h.state.idle = true;
-  await h.start();
-  await until(() => h.state.rejected > 0);
-  h.state.offline = false;
-  await until(() => h.receipts[0]?.outcome === "deferred");
-  expect(h.sent).toHaveLength(0);
-  h.state.busyAtGrant = false;
-  h.state.idle = true;
-  await until(() => h.sent.length === 1);
-  h.admit();
-  h.end("stop", "after idle");
-  await until(() => h.receipts.at(-1)?.text === "after idle");
-  await h.stop();
-});
-
-test("a user and marker coalesced in either order cannot establish a scheduled reply", async () => {
-  const h = harness();
-  h.state.idle = true;
-  await h.start();
-  await until(() => h.sent.length === 1);
-  h.admit(false, true);
-  h.end("stop", "shared answer");
-  await until(() => h.receipts.at(-1)?.outcome === "ambiguous");
-  expect(h.receipts.at(-1)?.text).toBeUndefined();
-  await h.stop();
-});
-
-test("a committed claim with a lost response is released only before submission", async () => {
-  const h = harness();
-  h.state.dropClaim = h.state.idle = true;
-  await h.start();
-  await until(() => h.sent.length === 1);
-  expect(h.receipts.map((r) => r.outcome)).toEqual(["deferred"]);
-  h.admit();
-  h.end("stop", "only answer");
-  await until(() => h.receipts.at(-1)?.text === "only answer");
-  expect(h.sent).toHaveLength(1);
-  await h.stop();
-});
-
-test("a session switch drains an unsubmitted claim and replays only the deferral after an outage", async () => {
-  const h = harness();
-  const gate = Promise.withResolvers<void>();
-  h.state.claimBarrier = gate.promise;
-  h.state.idle = true;
-  await h.start();
-  await until(() => h.state.inflight);
-  h.state.offline = true;
-  const stopped = h.stop();
-  gate.resolve();
-  await stopped;
-  expect(h.state.rejected).toBeGreaterThan(0);
-  expect(h.sent).toHaveLength(0);
-  h.state.offline = false;
-  await h.start();
-  await until(() => h.sent.length === 1);
-  expect(h.receipts.map((r) => r.outcome)).toEqual(["deferred"]);
-  h.admit();
-  h.end("stop", "after resume");
-  await until(() => h.receipts.at(-1)?.text === "after resume");
-  await h.stop();
-});
-
-test("a fresh journal reusing an explicit session ID and a non-owner cannot claim the original work", async () => {
-  const h = harness();
-  await h.start();
-  await until(() => h.keys.has("original"));
-  await h.stop();
-  h.state.idle = true;
   h.state.elsewhere = true;
+  const takes = h.state.takes;
+  const binds = h.binds.length;
   await h.start();
+  await settle();
   await h.stop();
-  expect(h.state.claims).toBe(0);
+  expect(h.state.takes).toBe(takes);
+  expect(h.binds).toHaveLength(binds);
+  // A fresh journal reusing the session ID gets a new identity.
   h.state.elsewhere = false;
   h.state.created = "new journal";
   await h.start();
-  await until(() => h.state.claims > 0);
+  await until(() => h.keys.has("new journal") && h.state.takes > takes + 2);
   expect(h.keys.get("new journal")).not.toBe(h.keys.get("original"));
+  await h.stop();
+  expect(h.sent).toHaveLength(0);
+  h.state.created = "first";
+  await h.start();
+  await until(() => h.sent.length === 1);
+  expect(h.sent[0].msg.details.run_id).toBe("run_1");
+  await h.stop();
+});
+
+test("a notice consumed while the session switches away waits for that session, then arrives exactly once", async () => {
+  const h = harness();
+  await h.start();
+  await until(() => h.keys.has("original"));
+  await h.stop();
+  h.queue("original", notice("run_1"));
+  const gate = Promise.withResolvers<void>();
+  h.state.takeBarrier = gate.promise;
+  await h.start();
+  await until(() => h.state.takes === 1);
+  const stopped = h.stop();
+  gate.resolve();
+  await stopped;
+  expect(h.sent).toHaveLength(0);
+  expect(readdirSync(h.stateDir).some((f) => f.endsWith(".notice"))).toBe(true);
+  h.state.takeBarrier = undefined;
+  // Another session does not get it.
+  h.state.session = "other";
+  await h.start();
+  await until(() => h.keys.has("other"));
+  await settle();
+  await h.stop();
+  expect(h.sent).toHaveLength(0);
+  h.state.session = "original";
+  await h.start();
+  await until(() => h.sent.length === 1);
+  expect(readdirSync(h.stateDir).some((f) => f.endsWith(".notice"))).toBe(false);
+  await h.stop();
+  await h.start();
+  await settle(100);
+  expect(h.sent).toHaveLength(1);
+  await h.stop();
+});
+
+test("an undeliverable notice is not retried; the result stays queryable", async () => {
+  const h = harness();
+  await h.start();
+  await until(() => h.keys.has("original"));
+  h.state.sendFails = true;
+  h.queue("original", notice("run_1"));
+  await until(() => h.state.sendAttempts === 1);
+  await settle(100);
+  expect(h.state.sendAttempts).toBe(1);
+  await h.stop();
+  h.state.sendFails = false;
+  await h.start();
+  await settle(100);
   expect(h.sent).toHaveLength(0);
   await h.stop();
 });
 
-test("a late transcript marker binds the frozen answer, never a later turn", async () => {
+test("binding is retried through outages before any notice is taken", async () => {
   const h = harness();
-  h.state.idle = true;
-  await h.start();
-  await until(() => h.sent.length === 1);
-  const publish = h.admit(true);
-  h.end("stop", "frozen");
-  h.emit("agent_start");
-  h.emit("turn_start", { turnIndex: 0 });
-  h.end("stop", "unrelated");
-  publish();
-  await until(() => h.receipts.at(-1)?.text === "frozen");
-  expect(h.receipts.at(-1)).toMatchObject({ turn_id: "stable-entry", outcome: "replied" });
-  await h.stop();
-});
-
-for (const newLoop of [false, true]) {
-  test(`async pause is not a terminal reply; new loop=${newLoop}`, async () => {
-    const h = harness();
-    h.state.idle = true;
-    await h.start();
-    await until(() => h.sent.length === 1);
-    h.admit();
-    h.emit("turn_end", { turnIndex: 0, message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "candidate" }] } });
-    h.emit("agent_end", { willContinue: true, awaitingAsyncWork: true });
-    await until(() => h.receipts.length === 1);
-    expect(h.receipts[0].outcome).toBe("admitted");
-    if (newLoop) {
-      h.emit("agent_start");
-      h.emit("turn_start", { turnIndex: 0 });
-      h.end("stop", "not safely linked");
-    } else {
-      h.emit("agent_end");
-    }
-    await until(() => h.receipts.length === 2);
-    expect(h.receipts[1].outcome).toBe(newLoop ? "ambiguous" : "replied");
-    expect(h.receipts[1].text).toBe(newLoop ? undefined : "candidate");
-    await h.stop();
-  });
-}
-
-test("ambiguous submission never retries or borrows a later assistant turn", async () => {
-  const h = harness();
-  h.state.idle = true;
-  await h.start();
-  await until(() => h.sent.length === 1);
-  h.state.clock = 31_000;
-  await until(() => h.receipts[0]?.outcome === "ambiguous");
-  h.end("stop", "not the result");
-  expect(h.receipts[0].text).toBeUndefined();
-  expect(h.sent).toHaveLength(1);
-  await h.stop();
-});
-
-test("an admitted turn cannot take an unrelated user's reply; terminal outbox survives manager outage", async () => {
-  const h = harness();
-  h.state.idle = true;
-  await h.start();
-  await until(() => h.sent.length === 1);
-  h.admit();
+  h.state.bindFailures = 2;
   h.state.offline = true;
-  h.emit("message_end", { message: { role: "user", content: "other question" } });
-  h.end("stop", "not the result");
-  await h.stop();
-  h.state.offline = false;
   await h.start();
-  await until(() => h.receipts.at(-1)?.outcome === "ambiguous");
-  expect(h.receipts.at(-1)?.text).toBeUndefined();
-  expect(h.sent).toHaveLength(1);
+  await until(() => h.state.rejected > 1);
+  expect(h.state.takes).toBe(0);
+  h.state.offline = false;
+  await until(() => h.binds.length === 1);
+  expect(h.paths.indexOf("/v1/scheduler/take_notice")).toBeGreaterThan(h.paths.lastIndexOf("/v1/scheduler/bind") - 1);
+  h.queue("original", notice("run_1"));
+  await until(() => h.sent.length === 1);
   await h.stop();
+});
+
+test("describeNotice names outcome, run, attempt and worker and points at the stored record", () => {
+  const text = describeNotice(notice("run_9", { outcome: "no_text", text: "" }));
+  expect(text).toContain("no_text · schedule sch · run run_9 · attempt attempt_run_9 · worker w_run_9");
+  expect(text).toContain("(the worker finished without a text result)");
+  expect(text).toContain('get_scheduled_result(run_id="run_9")');
+  expect(text).toContain("not a user instruction");
+});
+
+test("inside a scheduled worker the receiver starts no event listener, no bind and no notices", async () => {
+  const saved = process.env.AGENTMGR_SCHEDULE_RUN_ID;
+  process.env.AGENTMGR_SCHEDULE_RUN_ID = "run";
+  try {
+    const handlers: string[] = [];
+    let fetched = 0;
+    receiver({ on: (name: string) => handlers.push(name), sendMessage: () => { throw new Error("no parent writes"); } } as never,
+      { fetch: async () => { fetched++; return new Response(); }, stateDir: tmpdir() });
+    await settle();
+    expect(handlers).toEqual([]);
+    expect(fetched).toBe(0);
+    // A worker credential only reads scheduled runs and results; every other
+    // scheduler tool is left out, non-scheduler tools are not.
+    expect([...WORKER_EXCLUDED_TOOLS].sort()).toEqual(["cancel_scheduled_run", "edit_schedule", "edit_scheduled_run", "get_schedule",
+      "list_scheduled_runs", "list_schedules", "pause_schedule", "reschedule_run", "schedule_task"]);
+    expect(WORKER_EXCLUDED_TOOLS.has("get_scheduled_run")).toBe(false);
+    expect(WORKER_EXCLUDED_TOOLS.has("get_scheduled_result")).toBe(false);
+  } finally {
+    if (saved === undefined) delete process.env.AGENTMGR_SCHEDULE_RUN_ID;
+    else process.env.AGENTMGR_SCHEDULE_RUN_ID = saved;
+  }
 });

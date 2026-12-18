@@ -36,6 +36,9 @@ func Starter(binary, mode string) adapter.Starter {
 
 type worker struct {
 	resumeID string
+	// expectID is the fresh session a scheduled worker was admitted under;
+	// any frame naming another session kills it.
+	expectID string
 	proc     *adapter.Proc
 	em       *adapter.Emitter
 	cfgPath  string
@@ -64,7 +67,53 @@ type worker struct {
 // initRequestID is the control request that confirms a prompt-less resume.
 const initRequestID = "am_init"
 
+// scheduledDisallowed are tools that wait for a person; a scheduled worker
+// has nobody to answer them.
+const scheduledDisallowed = "AskUserQuestion"
+
+// startScheduled runs an isolated scheduled worker: a fresh saved session
+// whose ID is chosen here and admitted before the process starts. No
+// worker-tools and no hooks: with nothing to decide a permission prompt,
+// headless Claude Code denies it under the user's own rules and mode.
+func startScheduled(binary, mode string, spec adapter.StartSpec) (*worker, error) {
+	if err := spec.CheckScheduled(); err != nil {
+		return nil, err
+	}
+	id := uuid.NewString()
+	if err := spec.Admit(id); err != nil {
+		return nil, fmt.Errorf("admit scheduled worker: %w", err)
+	}
+	cmd := exec.Command(binary, "-p",
+		"--input-format", "stream-json",
+		"--output-format", "stream-json",
+		"--verbose",
+		"--session-id", id,
+		"--disallowedTools", scheduledDisallowed,
+		"--append-system-prompt", adapter.ScheduledInstructions,
+	)
+	if mode != "" {
+		cmd.Args = append(cmd.Args, "--permission-mode", mode)
+	}
+	cmd.Dir = spec.Cwd
+	cmd.Env = adapter.ScheduledEnv(os.Environ(), spec.ScheduledRunID)
+	cmd.SysProcAttr = adapter.ScheduledProcAttr()
+	p, err := adapter.StartProc(cmd)
+	if err != nil {
+		return nil, fmt.Errorf("start claude: %w", err)
+	}
+	w := &worker{proc: p, em: adapter.NewEmitter(), expectID: id, usage: adapter.UsageTracker{SubagentsCounted: true}}
+	go w.read()
+	if err := w.Send(context.Background(), spec.Prompt, protocol.DeliverQueue); err != nil {
+		w.Kill(syscall.SIGKILL)
+		return nil, err
+	}
+	return w, nil
+}
+
 func start(binary, mode string, spec adapter.StartSpec) (*worker, error) {
+	if spec.Scheduled {
+		return startScheduled(binary, mode, spec)
+	}
 	cfg := map[string]any{"mcpServers": map[string]any{
 		MCPServerName: map[string]any{
 			"command": spec.SelfBinary,
@@ -261,6 +310,10 @@ func (w *worker) read() {
 		}
 		if w.resumeID != "" && !w.ready && f.SessionID != "" && f.SessionID != w.resumeID {
 			// Never adopt a different (forked or new) native session.
+			w.Kill(syscall.SIGKILL)
+			return
+		}
+		if w.expectID != "" && f.SessionID != "" && f.SessionID != w.expectID {
 			w.Kill(syscall.SIGKILL)
 			return
 		}

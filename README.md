@@ -324,13 +324,11 @@ Ignore the `codex --remote unix://… resume …` hint on exit: that socket no l
 
 Commands with side effects are idempotent by `command_id`. Retrying returns the original outcome; changing the payload yields `command_conflict`. Answering a closed, stale or unrelated question returns `question_closed`. SQLite resolves races between answering a question and the worker withdrawing it in a single atomic transaction.
 
-### Schedule a controller turn (OMP)
+### Schedule an isolated subagent run
 
-Use `agentmgr omp` with a saved session. The same MCP server lists the
-scheduler tools alongside the worker tools. The receiver binds calls to
-the current OMP session automatically; a session ID in a prompt cannot
-select another controller. Unbound clients and other controller types
-cannot schedule or read these turns.
+Use a saved session in `agentmgr omp`, `agentmgr claude`, `agentmgr codex`
+or `agentmgr opencode`. The scheduler binds to the calling controller,
+not to a session ID in a prompt. Cline and Hermes are workers only.
 
 Call `schedule_task` with a `command_id`, `prompt`, and **either** an
 absolute `run_at` (RFC 3339 with offset, millisecond precision) **or** a
@@ -350,26 +348,40 @@ the instant ten minutes from now. Examples:
   occurrence. `edit_scheduled_run`, `reschedule_run` and
   `cancel_scheduled_run` change only a **pending** run. The original
   `occurrence` stays fixed when its `run_at` moves.
-- `get_scheduled_result` by `run_id` reads the persisted final reply or
-  `no_text`, `interrupted`, `failed` or `ambiguous` outcome. A reply is
-  evidence of what the assistant said, not proof that an external action
-  succeeded or background work finished.
+- `get_scheduled_result` by `run_id` reads the persisted final text or
+  `no_text`, `interrupted`, `failed` or `ambiguous` outcome, together with
+  the occurrence `prompt`, `attempt_id` and the worker's native
+  `worker_session_id`. A reply is evidence of what the subagent said, not
+  proof that an external action succeeded or background work finished.
 
-The manager keeps due work in SQLite while the session is busy or closed.
-Resume the same session with `agentmgr omp --resume <id>` under the same
-local user and state directory. Keep `$XDG_STATE_HOME/agentmgr/controllers`
-(default `~/.local/state/agentmgr/controllers`) private and intact: it holds
-session credentials and unsent result receipts. Like the manager socket,
-these protect against accidental cross-session access, not code running
-as the same OS user.
+The **manager**, not the terminal, starts a fresh local worker of the
+same type in the registered project directory. It does not copy the
+controller's conversation. Closing the terminal neither pauses schedules
+nor cancels a running job. Keep `agentmgr serve` running; a stopped
+manager cannot execute work. Only one attempt per controller runs at a
+time. To stop future starts, pause the schedule before closing the session.
 
-The receiver starts an agent-attributed turn in that session's current
-context, not a worker. It records admission from the OMP branch entry
-and captures the final assistant text automatically. OMP's extension API
-does not atomically acknowledge submission. If a disconnect or crash
-leaves a dispatch in doubt, the receiver reconciles it on reconnect;
-it never automatically resends uncertain work. Inspect the transcript
-before scheduling a replacement.
+Workers use the manager's environment, credentials, configured binaries
+and project settings. Make sure the service can find the CLI **and its
+runtime** (for example `node` for an npm-installed Codex). Shell startup
+files and interactive model or permission overrides are not inherited.
+Don't schedule work that needs someone to answer an interactive prompt.
+
+The manager saves the outcome before offering a short notice to the
+original session. Resume that same interactive controller to receive
+pending notices. One-shot `agentmgr claude -p` calls can schedule work
+but do not start a background listener or consume pending notices.
+A notice identifies the run, attempt and native worker session when
+available. If delivery is uncertain the notice is not replayed; use
+`get_scheduled_result` to retrieve the stored result. An `ambiguous`
+attempt is never automatically repeated: inspect the native history and
+external effects before scheduling a replacement.
+
+**Upgrade:** reopen existing saved OMP controllers once with the updated
+launcher from the original project so the manager learns where to run
+their jobs. Keep `$XDG_STATE_HOME/agentmgr/controllers` (default
+`~/.local/state/agentmgr/controllers`) private and intact. Controller keys
+separate sessions, not processes running as the same OS user.
 
 ### Hand off a terminal session to a worker
 

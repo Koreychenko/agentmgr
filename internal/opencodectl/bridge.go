@@ -58,6 +58,13 @@ type Bridge struct {
 	Session string
 	// HTTP is the client for the server (default: a plain client).
 	HTTP *http.Client
+	// StateDir is the native controller registry (turnsched); when set, the
+	// bridge registers the project directory of the root session the user
+	// works in and delivers that session's scheduled-run notices to it only.
+	StateDir string
+	// Dir is the absolute project directory the server was started in, used
+	// when the server does not report a session's own directory.
+	Dir string
 
 	mu        sync.Mutex
 	target    string             // session events are delivered to
@@ -121,6 +128,9 @@ func (b *Bridge) Run(ctx context.Context) error {
 		return nil
 	}
 	go b.follow(ctx)
+	if b.StateDir != "" {
+		go b.schedules(ctx)
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -424,6 +434,10 @@ func (b *Bridge) retarget(ctx context.Context, id, why string) {
 	if changed {
 		b.Log.Info("delivering to session", "session", id, "because", why)
 		b.signal()
+		if b.StateDir != "" {
+			// Before the user's first schedule_task in it.
+			go b.registerSession(ctx, id)
+		}
 	}
 }
 

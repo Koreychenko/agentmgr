@@ -35,8 +35,13 @@ type Bridge struct {
 	Manager     *manager.Client
 	Log         *slog.Logger
 	OutageAfter time.Duration
+	// StateDir is the native controller registry (turnsched); when set, the
+	// bridge registers each top-level thread's project directory and delivers
+	// its scheduled-run notices into that thread only.
+	StateDir string
 
 	conn    *websocket.Conn
+	turnMu  sync.Mutex // one bridge-started turn at a time
 	mu      sync.Mutex
 	nextID  int64
 	pending map[int64]chan rpcMessage
@@ -66,6 +71,8 @@ type rpcMessage struct {
 // Run connects (retrying until the app-server accepts) and delivers events
 // until ctx is done or the connection is lost.
 func (b *Bridge) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	b.pending = map[int64]chan rpcMessage{}
 	b.wake = make(chan struct{}, 1)
 	if err := b.dial(ctx); err != nil {
@@ -83,6 +90,9 @@ func (b *Bridge) Run(ctx context.Context) error {
 		return err
 	}
 	go b.follow(ctx)
+	if b.StateDir != "" {
+		go b.schedules(ctx)
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -150,7 +160,7 @@ func (b *Bridge) call(ctx context.Context, method string, params any) (json.RawM
 	select {
 	case m := <-ch:
 		if m.Error != nil {
-			return nil, fmt.Errorf("%s: %s", method, m.Error.Message)
+			return nil, &RPCError{Method: method, Message: m.Error.Message}
 		}
 		return m.Result, nil
 	case <-ctx.Done():
@@ -196,8 +206,17 @@ func (b *Bridge) read(ctx context.Context) error {
 	}
 }
 
+// RPCError is the app-server's explicit refusal of a request (as opposed to a
+// lost connection or timeout, after which the outcome is unknown).
+type RPCError struct {
+	Method, Message string
+}
+
+func (e *RPCError) Error() string { return e.Method + ": " + e.Message }
+
 type threadInfo struct {
 	ID                 string `json:"id"`
+	Cwd                string `json:"cwd"`
 	Ephemeral          bool   `json:"ephemeral"`
 	ParentThreadID     string `json:"parentThreadId"`
 	AttachedToThreadID string `json:"attachedToThreadId"`
@@ -250,6 +269,8 @@ func (b *Bridge) deliver(ctx context.Context) error {
 	if empty {
 		return nil
 	}
+	b.turnMu.Lock()
+	defer b.turnMu.Unlock()
 	t, err := b.target(ctx)
 	if err != nil {
 		return err

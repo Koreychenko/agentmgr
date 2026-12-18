@@ -123,9 +123,13 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
-	if err := addColumns(ctx, db, "sessions", sessionControlColumns); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("migrate: %w", err)
+	for table, cols := range map[string][][2]string{
+		"sessions": sessionControlColumns, "scheduled_runs": scheduledRunColumns, "scheduled_results": scheduledResultColumns,
+	} {
+		if err := addColumns(ctx, db, table, cols); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("migrate: %w", err)
+		}
 	}
 	return &Store{db: db}, nil
 }

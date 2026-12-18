@@ -2,7 +2,7 @@
 
 // Command agentmgr is the agent manager: a manager daemon with an embedded
 // local supervisor, a standalone supervisor for remote hosts, the MCP server
-// for the controlling OMP session, and the worker-tools MCP server.
+// for the controlling session, and the worker-tools MCP server.
 package main
 
 import (
@@ -37,6 +37,7 @@ import (
 	"github.com/koreychenko/agentmgr/internal/protocol"
 	"github.com/koreychenko/agentmgr/internal/store"
 	"github.com/koreychenko/agentmgr/internal/supervisor"
+	"github.com/koreychenko/agentmgr/internal/turnsched"
 	"github.com/koreychenko/agentmgr/internal/workertools"
 )
 
@@ -48,13 +49,14 @@ commands:
   serve               run the manager with an embedded local supervisor
   supervisor          run a standalone host supervisor (remote hosts)
   supervisor attach   bridge stdio to the local supervisor socket (ssh remote command)
-  mcp                 MCP server for the controlling OMP session (stdio)
+  mcp                 MCP server for the controlling session (stdio)
   worker-tools        MCP server injected into Claude workers (stdio)
   omp [omp args]      start an interactive OMP session as the controlling agent
   claude [claude args] start an interactive Claude Code session as the controlling agent
   codex [codex args]  start an interactive Codex session as the controlling agent
   opencode [mini] [opencode args] start an interactive OpenCode session as the controlling agent
-  claude-wait         event waiter run by the hooks of "agentmgr claude" (internal)
+  claude-wait         event and scheduled-notice waiter run by the hooks of "agentmgr claude" (internal)
+  claude-hook         session binding hook of "agentmgr claude" (internal)
   tools               print the controller tool definitions (JSON)
   call <tool>         run a controller tool with JSON arguments from stdin
   host add|remove|list  manage remote worker hosts (ssh)
@@ -106,6 +108,8 @@ func run(ctx context.Context, cmd string, args []string) error {
 		return runSupervisor(ctx, cfg, logger())
 	case "mcp":
 		socket := fs.String("socket", "", "manager socket (overrides the config; set by launchers whose agent filters the environment)")
+		native := fs.String("native", "", "native controller harness: claude|codex|opencode (set by the launcher)")
+		state := fs.String("state", "", "native controller registry directory (default: next to the manager database)")
 		_ = fs.Parse(args)
 		cfg, err := config.Load(*cfgPath)
 		if err != nil {
@@ -115,7 +119,16 @@ func run(ctx context.Context, cmd string, args []string) error {
 			cfg.ManagerSocket = *socket
 		}
 		mcpserver.Version = version
-		return mcpserver.New(manager.NewClient(cfg.ManagerSocket).WithController(os.Getenv("AGENTMGR_CONTROLLER"))).Run(ctx, &mcp.StdioTransport{})
+		if *native == "" {
+			return mcpserver.New(manager.NewClient(cfg.ManagerSocket).WithController(os.Getenv("AGENTMGR_CONTROLLER"))).Run(ctx, &mcp.StdioTransport{})
+		}
+		sessions := turnsched.Sessions{Dir: firstNonEmpty(*state, controllerDir(cfg)), Agent: protocol.AgentType(*native)}
+		if !turnsched.Native(sessions.Agent) {
+			return fmt.Errorf("-native must be claude, codex or opencode, not %q", *native)
+		}
+		// Each native session authenticates with its own key; never a shared
+		// credential from the environment.
+		return mcpserver.NewNative(manager.NewClient(cfg.ManagerSocket), sessions).Run(ctx, &mcp.StdioTransport{})
 	case "worker-tools":
 		session := fs.String("session", "", "worker session id")
 		socket := fs.String("socket", "", "supervisor socket")
@@ -156,6 +169,12 @@ func run(ctx context.Context, cmd string, args []string) error {
 			return err
 		}
 		os.Exit(claudeWait(ctx, cfg, os.Stdin))
+	case "claude-hook":
+		cfg, err := config.Load(config.DefaultPath())
+		if err != nil {
+			return err
+		}
+		return claudeHook(cfg, os.Stdin)
 	case "tools":
 		_ = fs.Parse(args)
 		cfg, err := config.Load(*cfgPath)
@@ -271,7 +290,6 @@ func serve(ctx context.Context, cfg config.Config, cfgPath string, log *slog.Log
 		log.Error("record handoff startup", "err", err)
 	}
 	go svc.RunControlWatch(ctx)
-	go svc.RunScheduler(ctx)
 	hosts := map[string]manager.HostLink{}
 	for name, hc := range cfg.Hosts {
 		h := manager.NewHostConn(name, hc, cfg, svc, log.With("component", "hostconn"))
@@ -338,6 +356,20 @@ func serve(ctx context.Context, cfg config.Config, cfgPath string, log *slog.Log
 	if err != nil {
 		return err
 	}
+	// The scheduler starts only once this daemon owns the manager socket, so a
+	// second daemon that loses the listen race never dispatches turns. It is
+	// cancelled and joined on every return path; this defer runs before the
+	// store's deferred Close, so no scheduled attempt touches a closed DB.
+	schedCtx, stopSched := context.WithCancel(ctx)
+	schedDone := make(chan struct{})
+	go func() {
+		defer close(schedDone)
+		svc.RunScheduler(schedCtx)
+	}()
+	defer func() {
+		stopSched()
+		<-schedDone
+	}()
 	srv := &http.Server{Handler: manager.NewHandler(svc, log.With("component", "api")), ReadHeaderTimeout: 10 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
 	go func() {

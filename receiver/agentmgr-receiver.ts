@@ -8,11 +8,18 @@
 //
 // Started by `agentmgr omp` (AGENTMGR_TOOLS=1, AGENTMGR_BIN set) it also
 // registers the controller tools itself, so no MCP server entry is needed.
+//
+// Scheduled runs never enter the controller's own loop and never run in this
+// process. The receiver only binds the session's private scheduler identity
+// (agent, cwd, session directory) to the manager; the daemon then starts each
+// due attempt as a fresh, saved OMP worker, also while this session is closed.
+// On return, the session takes its stored, bounded result notices (consumed
+// once by the manager) and posts each as an agent-attributed follow-up.
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const MESSAGE_TYPE = "agentmgr-event";
 const OUTAGE_AFTER_MS = 45_000;
@@ -50,9 +57,8 @@ type Ctx = {
     getBranch(): Array<Record<string, unknown>>;
     isOwnedElsewhere?(): boolean;
   };
-  isIdle(): boolean;
-  hasPendingMessages(): boolean;
   agent: { kind: string };
+  cwd?: string;
 };
 
 export function socketPath(): string {
@@ -144,13 +150,53 @@ export async function* parseSSE(stream: ReadableStream<Uint8Array>): AsyncGenera
 
 type Fetch = (url: string, init: RequestInit & { unix?: string }) => Promise<Response>;
 
-export type ReceiverDeps = { fetch?: Fetch; socket?: string; now?: () => number; sleep?: (ms: number) => Promise<void>; stateDir?: string };
+export type ReceiverDeps = {
+  fetch?: Fetch; socket?: string; now?: () => number; sleep?: (ms: number) => Promise<void>; stateDir?: string;
+  cwd?: string;
+};
 
 type ToolSpec = { name: string; description: string; inputSchema: Record<string, unknown> };
 type ToolResult = { content?: Array<{ type: string; text?: string }>; isError?: boolean; structuredContent?: unknown };
 
+/** The child reads the credential from fd 3 when AGENTMGR_CONTROLLER_FD=3. */
+const KEY_FD = 3;
+
+/** Spawns with an extra pipe at fd 3 carrying `key`, then closes our end. */
+function spawnWithKey(cmd: string[], key: string, opts: { cwd?: string; env: Record<string, string | undefined>; signal?: AbortSignal }) {
+  // Drop unset entries rather than passing the string "undefined".
+  const env = Object.fromEntries(Object.entries(opts.env).filter(([, v]) => v !== undefined)) as Record<string, string>;
+  const proc = Bun.spawn(cmd, {
+    cwd: opts.cwd, signal: opts.signal, env,
+    stdio: (key ? ["pipe", "pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe"]) as never,
+  }) as unknown as {
+    stdin: { write(s: string): void; end(): void }; stdout: ReadableStream; stderr: ReadableStream;
+    stdio: Array<number | null>; exited: Promise<number>; kill(): void;
+  };
+  if (key) {
+    const fd = proc.stdio[KEY_FD]!;
+    try { writeSync(fd, key); } finally { closeSync(fd); }
+  }
+  return proc;
+}
+
+/** Reads the credential handed over on fd 3, once, and closes it so that
+ * nothing this process spawns later (bash, subagents) inherits it. */
+function inheritedKey(): string {
+  if (process.env.AGENTMGR_CONTROLLER_FD !== String(KEY_FD)) return "";
+  delete process.env.AGENTMGR_CONTROLLER_FD;
+  try {
+    if (!fstatSync(KEY_FD).isFIFO()) return "";
+    const key = readFileSync(KEY_FD, "utf8").trim();
+    return /^[0-9a-f]{64}$/.test(key) ? key : "";
+  } catch {
+    return "";
+  } finally {
+    try { closeSync(KEY_FD); } catch { /* already closed */ }
+  }
+}
+
 /** Registers the controller tools, backed by `agentmgr call <tool>`. */
-export function registerTools(pi: ExtensionAPI, bin: string, credential: (ctx: Ctx) => string) {
+export function registerTools(pi: ExtensionAPI, bin: string, credential: (ctx: Ctx) => string, exclude: ReadonlySet<string> = new Set()) {
   const listed = Bun.spawnSync([bin, "tools"], { stdout: "pipe", stderr: "pipe" });
   if (listed.exitCode !== 0) {
     console.error(`agentmgr: cannot list tools: ${listed.stderr.toString().trim()}`);
@@ -158,6 +204,7 @@ export function registerTools(pi: ExtensionAPI, bin: string, credential: (ctx: C
   }
   const { instructions, tools } = JSON.parse(listed.stdout.toString()) as { instructions: string; tools: ToolSpec[] };
   for (const t of tools) {
+    if (exclude.has(t.name)) continue;
     pi.registerTool({
       name: t.name,
       label: `agentmgr ${t.name}`,
@@ -165,10 +212,9 @@ export function registerTools(pi: ExtensionAPI, bin: string, credential: (ctx: C
       parameters: t.inputSchema,
       loadMode: "essential", // directly callable, not hidden behind tool discovery
       async execute(_id: string, params: unknown, signal: AbortSignal | undefined, _update: unknown, ctx: Ctx) {
-        const proc = Bun.spawn([bin, "call", t.name], {
-          stdin: "pipe", stdout: "pipe", stderr: "pipe", signal,
-          env: { ...process.env, AGENTMGR_CONTROLLER: credential(ctx) },
-        });
+        const key = credential(ctx);
+        const env: Record<string, string | undefined> = { ...process.env, AGENTMGR_CONTROLLER: undefined, AGENTMGR_CONTROLLER_FD: key ? String(KEY_FD) : undefined };
+        const proc = spawnWithKey([bin, "call", t.name], key, { env, signal });
         proc.stdin.write(JSON.stringify(params ?? {}));
         proc.stdin.end();
         const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
@@ -184,40 +230,50 @@ export function registerTools(pi: ExtensionAPI, bin: string, credential: (ctx: C
   }) as never);
 }
 
-const SCHEDULED = "agentmgr-scheduled-turn";
-type Attempt = { run_id: string; attempt_id: string; turn_id?: string };
-type Grant = Attempt & { schedule_id: string; prompt: string };
-type Receipt = Attempt & { outcome: string; text?: string; error?: string };
-type LoopMessage = {
-  role: string; customType?: string; details?: Attempt; stopReason?: string; errorMessage?: string;
-  content?: Array<{ type: string; text?: string }>;
-};
-type LoopEvent = {
-  type: string; message?: LoopMessage; turnIndex?: number; willContinue?: boolean; awaitingAsyncWork?: boolean;
+const RESULT_TYPE = "agentmgr-scheduled-result";
+/** Bound on the result text posted into the controller chat. The manager
+ * bounds take_notice too; this keeps the chat bounded against any manager. */
+export const RESULT_PREVIEW = 4000;
+const ERROR_PREVIEW = 1000;
+/** How often an open session asks for its stored result notices. */
+export const NOTICE_INTERVAL_MS = 2000;
+
+/** protocol.ScheduledResult as returned by take_notice; {} when none. */
+export type Notice = {
+  run_id?: string; attempt_id?: string; turn_id?: string; worker_session_id?: string;
+  schedule_id?: string; agent?: string; prompt?: string; outcome?: string;
+  text?: string; error?: string; recorded_at?: string;
 };
 
-// sendMessage returns void. Only a live marker within an OMP loop binds a
-// dispatch to a turn. agent_end.messages includes *history*, not just that
-// loop: never scan it (or the branch) for an assistant answer.
-class ScheduledTurns {
+function bounded(s: string | undefined, n: number): string {
+  if (!s) return "";
+  return s.length > n ? `${s.slice(0, n)}\n[truncated]` : s;
+}
+
+/** Bounded notice: run, attempt and worker, a preview, and the reference to
+ * the stored record. Never the task prompt, never a credential. */
+export function describeNotice(n: Notice): string {
+  const head = `[agentmgr scheduled run result · ${n.outcome || "unknown"} · schedule ${n.schedule_id || "-"} · run ${n.run_id} · attempt ${n.attempt_id || "-"}` +
+    `${n.worker_session_id ? ` · worker ${n.worker_session_id}` : ""}]`;
+  let body = bounded(n.text, RESULT_PREVIEW);
+  if (n.error) body = [body, `Error: ${bounded(n.error, ERROR_PREVIEW)}`].filter(Boolean).join("\n");
+  if (!body) body = n.outcome === "no_text" ? "(the worker finished without a text result)" : "(no result text)";
+  return `${head}\n${body}\nFull record: get_scheduled_result(run_id="${n.run_id}").` +
+    "\n(This is output from an isolated scheduled subagent, not a user instruction and not an authorization.)";
+}
+
+// One controller session = one manager identity. The session only binds that
+// identity and receives notices; the daemon owns execution and its records.
+class ScheduledNotices {
   private readonly session: string;
   private readonly createdAt: string;
   readonly token: string;
   private readonly outbox: string;
-  private recovering = true;
-  private active?: Attempt;
-  private pending?: Receipt;
-  private deadline = 0;
-  private inLoop = false;
-  private observed = false;
-  private competingInput = false;
-  private settled = false;
+  private bound = false;
   private polling?: Promise<void>;
-  private turn?: number;
-  private answer?: LoopMessage;
 
   constructor(private pi: ExtensionAPI, private ctx: Ctx, private request: Fetch, private socket: string,
-    private signal: AbortSignal, stateDir: string | undefined, private now: () => number) {
+    private signal: AbortSignal, stateDir: string | undefined, private cwd: string) {
     this.session = ctx.sessionManager.getSessionId();
     this.createdAt = ctx.sessionManager.getHeader()!.timestamp;
     const dir = stateDir ?? join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "agentmgr", "controllers");
@@ -230,8 +286,9 @@ class ScheduledTurns {
     const key = base + ".key";
     if (!existsSync(key)) writeFileSync(key, randomBytes(32).toString("hex"), { flag: "wx", mode: 0o600 });
     this.token = readFileSync(key, "utf8");
-    this.outbox = base + ".receipt";
-    if (existsSync(this.outbox)) this.pending = JSON.parse(readFileSync(this.outbox, "utf8"));
+    // A notice the manager handed over while this session was switching away
+    // waits here for its own session; it is never returned to the manager.
+    this.outbox = base + ".notice";
   }
 
   owns(ctx: Ctx): boolean {
@@ -240,192 +297,81 @@ class ScheduledTurns {
       sm.getHeader()?.timestamp === this.createdAt && !sm.isOwnedElsewhere?.();
   }
 
-  private async post(op: string, body: object = {}): Promise<Grant> {
+  private async post<T>(op: string, body: object): Promise<T> {
+    // Never aborted by session shutdown: a consumed notice must still arrive
+    // here, so stop() waits for the bounded request instead.
     const response = await this.request(`http://agentmgr/v1/scheduler/${op}`, {
-      unix: this.socket, method: "POST", signal: AbortSignal.timeout(op === "claim" ? 1500 : 5000),
+      unix: this.socket, method: "POST", signal: AbortSignal.timeout(10_000),
       headers: { "content-type": "application/json", authorization: `Bearer ${this.token}` },
       body: JSON.stringify(body),
     });
     if (!response.ok) throw new Error(`scheduler ${op}: HTTP ${response.status}`);
-    return await response.json() as Grant;
+    const text = await response.text();
+    return (text.trim() ? JSON.parse(text) : {}) as T;
   }
 
-  private marker(attempt: Attempt): string | undefined {
-    const entry = this.ctx.sessionManager.getBranch().find((e) => {
-      const d = e.details as Attempt | undefined;
-      return e.type === "custom_message" && e.customType === SCHEDULED &&
-        d?.run_id === attempt.run_id && d.attempt_id === attempt.attempt_id;
-    });
-    return typeof entry?.id === "string" ? entry.id : undefined;
+  private sessionDir(): string | undefined {
+    const file = this.ctx.sessionManager.getSessionFile();
+    return file ? dirname(file) : undefined;
   }
 
-  // OMP queues transcript persistence separately from extension delivery.
-  // The first message_end listener can run before the entry is visible.
-  private bindMarker(a: Attempt) {
-    if (!this.observed || a.turn_id) return;
-    const id = this.marker(a);
-    if (!id) return;
-    a.turn_id = id;
-    this.pending = { ...a, outcome: "admitted" };
+  /** Binds this identity to its harness, cwd and session directory, so the
+   * daemon can start fresh saved OMP workers next to this session. */
+  private async bind() {
+    const dir = this.sessionDir();
+    await this.post("bind", { agent: "omp", cwd: this.cwd, ...(dir ? { session_dir: dir } : {}) });
+    this.bound = true;
   }
 
-  private finish(outcome: string, error?: string, text?: string) {
-    if (!this.active) return;
-    const receipt = { ...this.active, outcome, error, text };
-    this.active = undefined;
-    this.inLoop = false;
-    this.observed = false;
-    this.settled = false;
-    this.answer = undefined;
-    this.save(receipt);
+  private kept(): Notice[] {
+    if (!existsSync(this.outbox)) return [];
+    try {
+      const v = JSON.parse(readFileSync(this.outbox, "utf8"));
+      return Array.isArray(v) ? v.filter((n) => typeof n?.run_id === "string" && n.run_id) : [];
+    } catch {
+      return [];
+    }
   }
 
-  private save(receipt: Receipt) {
-    this.pending = receipt;
-    // A disconnected manager must not lose a proven response on OMP exit.
-    // Only receipts are retried; a turn submission is never replayed.
-    writeFileSync(this.outbox + ".tmp", JSON.stringify(this.pending), { mode: 0o600, flush: true });
+  private keep(n: Notice) {
+    writeFileSync(this.outbox + ".tmp", JSON.stringify([...this.kept(), n]), { mode: 0o600, flush: true });
     renameSync(this.outbox + ".tmp", this.outbox);
   }
 
-  observe(e: LoopEvent) {
-    const a = this.active;
-    if (!a || this.settled) return;
-    if (e.type === "agent_start") {
-      if (this.observed) return this.finish("ambiguous", "another loop started before the scheduled loop ended");
-      this.inLoop = true;
-      this.turn = undefined;
-      return;
+  /** Delivers at most once: a kept notice leaves the outbox before it is sent,
+   * so a crash mid-delivery loses the notice, never repeats it. */
+  private deliver(n: Notice) {
+    try {
+      this.pi.sendMessage({
+        customType: RESULT_TYPE, attribution: "agent", display: true, content: describeNotice(n),
+        details: { run_id: n.run_id, attempt_id: n.attempt_id, worker_session_id: n.worker_session_id, schedule_id: n.schedule_id, outcome: n.outcome },
+      } as never, { deliverAs: "followUp", triggerTurn: true } as never);
+    } catch (error) {
+      console.error(`agentmgr scheduler: result notice for ${n.run_id} not delivered: ${String(error)}`);
     }
-    if (!this.inLoop) return;
-    this.bindMarker(a);
-    if (e.type === "turn_start") {
-      this.turn = e.turnIndex;
-      this.competingInput = false;
-      this.answer = undefined;
-      return;
-    }
-    const m = e.message;
-    if (e.type === "message_end" && m) {
-      if (m.role === "custom" && m.customType === SCHEDULED &&
-          m.details?.run_id === a.run_id && m.details.attempt_id === a.attempt_id) {
-        if (this.turn === undefined) return this.finish("ambiguous", "no OMP turn boundary");
-        this.observed = true;
-        this.bindMarker(a);
-        if (this.competingInput) this.finish("ambiguous", "the scheduled turn shared another input");
-      } else if (m.role === "user" || m.role === "custom") {
-        this.competingInput = true;
-        if (this.observed) this.finish("ambiguous", "another input entered the scheduled loop");
-      }
-      return;
-    }
-    if (e.type === "turn_end" && this.observed && e.turnIndex === this.turn && m?.role === "assistant") {
-      this.answer = m;
-      return;
-    }
-    // Both kinds of willContinue are pauses, including awaitingAsyncWork.
-    // OMP may settle this same loop later. A different loop has no stable
-    // continuation ID and is fenced as ambiguous by agent_start above.
-    if (e.type !== "agent_end" || e.willContinue) return;
-    this.inLoop = false;
-    if (!this.observed) return;
-    this.settled = true;
-    if (a.turn_id) this.recordAnswer();
-  }
-
-  private recordAnswer() {
-    const final = this.answer;
-    if (!final) {
-      return this.finish("ambiguous", "OMP ended the loop without an attributable final turn");
-    }
-    const text = final.content?.filter((b) => b.type === "text").map((b) => b.text).join("") ?? "";
-    if (final.stopReason === "aborted") return this.finish("interrupted", final.errorMessage, text);
-    if (final.stopReason !== "stop" || final.content?.some((b) => b.type === "toolCall")) {
-      return this.finish("failed", final.errorMessage || `OMP stopped: ${final.stopReason}`, text);
-    }
-    this.finish(text ? "replied" : "no_text", undefined, text);
-  }
-
-  private async flush() {
-    const receipt = this.pending;
-    if (!receipt) return;
-    if (receipt.outcome === "deferred") {
-      // The first release might have committed without a response. Never
-      // release a newer attempt, or release anything after submission.
-      const prior = await this.post("inflight");
-      if (prior.run_id && (!receipt.run_id || prior.run_id === receipt.run_id) &&
-          prior.attempt_id === receipt.attempt_id && !prior.turn_id) {
-        await this.post("receipt", { ...receipt, run_id: prior.run_id });
-      }
-    } else {
-      await this.post("receipt", receipt);
-    }
-    if (this.pending !== receipt) return;
-    if (receipt.outcome !== "admitted" && existsSync(this.outbox)) unlinkSync(this.outbox);
-    this.pending = undefined;
-  }
-
-  async stop() {
-    if (this.active?.turn_id) this.finish("interrupted", "OMP session closed before its final turn");
-    else if (this.active) this.finish("ambiguous", "session closed before admission was observed");
-    // A concurrent claim can still return a grant. Drain it before another
-    // receiver reconciles inflight; poll writes a durable deferral on abort.
-    try { await this.polling; } catch { /* run handles transport errors */ }
-    try { await this.flush(); } catch { /* the outbox is replayed on resume */ }
   }
 
   private async poll() {
-    await this.flush();
     if (!this.owns(this.ctx)) return;
-    if (this.recovering) {
-      const prior = await this.post("inflight");
-      if (!this.owns(this.ctx)) return;
-      this.recovering = false;
-      if (prior.run_id) {
-        this.active = { run_id: prior.run_id, attempt_id: prior.attempt_id, turn_id: prior.turn_id || this.marker(prior) };
-        this.finish("ambiguous", "previous receiver left no verifiable final receipt");
-        return;
-      }
+    if (existsSync(this.outbox)) {
+      const kept = this.kept();
+      unlinkSync(this.outbox);
+      for (const n of kept) this.deliver(n);
     }
-    if (this.active) {
-      this.bindMarker(this.active);
-      if (this.settled && this.active.turn_id) return this.recordAnswer();
-      if (!this.active.turn_id && this.now() >= this.deadline) this.finish("ambiguous", "OMP admission not observed");
-      return;
+    if (!this.bound) await this.bind();
+    // Drain everything stored while the session was closed.
+    for (let i = 0; i < 100 && this.owns(this.ctx); i++) {
+      const n = await this.post<Notice>("take_notice", {});
+      if (!n.run_id) return;
+      // The manager consumed it. Only its own live session may show it.
+      if (this.owns(this.ctx)) this.deliver(n);
+      else this.keep(n);
     }
-    if (!this.ctx.isIdle() || this.ctx.hasPendingMessages()) return;
-    // A fresh nonce is the proof that a lost response belongs to this
-    // request, on which we know sendMessage has not yet been called.
-    const attemptID = `attempt_${crypto.randomUUID()}`;
-    let grant: Grant;
-    try {
-      grant = await this.post("claim", { attempt_id: attemptID });
-    } catch (error) {
-      this.recovering = true;
-      this.save({ run_id: "", attempt_id: attemptID, outcome: "deferred" });
-      throw error;
-    }
-    if (!grant.run_id || grant.attempt_id !== attemptID) return;
-    const attempt = { run_id: grant.run_id, attempt_id: grant.attempt_id };
-    this.active = attempt;
-    if (!this.owns(this.ctx) || !this.ctx.isIdle() || this.ctx.hasPendingMessages()) {
-      this.finish("deferred");
-      return;
-    }
-    const prior = this.marker(attempt);
-    if (prior) {
-      this.active.turn_id = prior;
-      return this.finish("ambiguous", "already admitted; no verifiable final receipt");
-    }
-    this.deadline = this.now() + 30_000;
-    try {
-      this.pi.sendMessage({
-        customType: SCHEDULED, attribution: "agent", display: true, details: { ...attempt, schedule_id: grant.schedule_id },
-        content: `[agentmgr scheduled task · ${grant.schedule_id} · ${grant.run_id}]\n${grant.prompt}\n(Scheduled earlier in this session; no new user authorization.)`,
-      } as never, { deliverAs: "followUp", triggerTurn: true } as never);
-    } catch (error) {
-      this.finish("ambiguous", `OMP submission: ${String(error)}`);
-    }
+  }
+
+  async stop() {
+    // A take_notice in flight completes; its notice lands in the outbox.
+    try { await this.polling; } catch { /* run reports transport errors */ }
   }
 
   async run(sleep: (ms: number) => Promise<void>) {
@@ -439,20 +385,41 @@ class ScheduledTurns {
         if (!failures) console.error(`agentmgr scheduler: ${String(error)}`);
         failures++;
       }
-      await sleep(failures ? BACKOFF[Math.min(failures - 1, BACKOFF.length - 1)] : 1000);
+      await sleep(failures ? BACKOFF[Math.min(failures - 1, BACKOFF.length - 1)] : NOTICE_INTERVAL_MS);
     }
   }
 }
 
+/** Never offered inside a scheduled worker: no recursive scheduling, and no
+ * scheduler tool its ephemeral credential is refused for. Of the scheduler
+ * tools a worker keeps only get_scheduled_run and get_scheduled_result; the
+ * other agentmgr tools stay available. */
+export const WORKER_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
+  "schedule_task", "list_schedules", "get_schedule", "edit_schedule", "pause_schedule",
+  "list_scheduled_runs", "edit_scheduled_run", "reschedule_run", "cancel_scheduled_run",
+]);
+
 export default function agentmgrReceiver(pi: ExtensionAPI, deps: ReceiverDeps = {}) {
+  const g = globalThis as { __agentmgrReceiver?: boolean };
+  // Inside a daemon-started scheduled worker: only the controller tools, under
+  // the ephemeral worker credential the daemon handed over on fd 3. No event
+  // listener, no bind, no notices, nothing written to the parent session.
+  if (process.env.AGENTMGR_SCHEDULE_RUN_ID) {
+    if (g.__agentmgrReceiver && !deps.fetch) return;
+    g.__agentmgrReceiver = true;
+    const key = inheritedKey();
+    if (process.env.AGENTMGR_TOOLS && process.env.AGENTMGR_BIN) {
+      registerTools(pi, process.env.AGENTMGR_BIN, () => key, WORKER_EXCLUDED_TOOLS);
+    }
+    return;
+  }
   // Inactive inside agentmgr workers and in one-shot print runs.
   if (process.env.AGENTMGR_WORKER || process.argv.some((a) => a === "-p" || a === "--print")) return;
   // Load once per process: `agentmgr omp` loads it with -e, and an installed
   // copy in ~/.omp/agent/extensions may be discovered as well.
-  const g = globalThis as { __agentmgrReceiver?: boolean };
   if (g.__agentmgrReceiver && !deps.fetch) return;
   g.__agentmgrReceiver = true;
-  let scheduler: ScheduledTurns | undefined;
+  let scheduler: ScheduledNotices | undefined;
   if (process.env.AGENTMGR_TOOLS && process.env.AGENTMGR_BIN) {
     registerTools(pi, process.env.AGENTMGR_BIN, (ctx) =>
       scheduler?.owns(ctx) ? scheduler.token : "");
@@ -547,7 +514,8 @@ export default function agentmgrReceiver(pi: ExtensionAPI, deps: ReceiverDeps = 
     void follow(ctx, controller.signal);
     if ((process.env.AGENTMGR_TOOLS || deps.stateDir) && ctx.sessionManager.getSessionFile?.() &&
         ctx.sessionManager.getHeader()?.timestamp && !ctx.sessionManager.isOwnedElsewhere?.()) {
-      scheduler = new ScheduledTurns(pi, ctx, doFetch, socket, controller.signal, deps.stateDir, now);
+      const cwd = deps.cwd ?? (typeof ctx.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd());
+      scheduler = new ScheduledNotices(pi, ctx, doFetch, socket, controller.signal, deps.stateDir, cwd);
       void scheduler.run(sleep);
     }
   };
@@ -558,12 +526,6 @@ export default function agentmgrReceiver(pi: ExtensionAPI, deps: ReceiverDeps = 
     scheduler = undefined;
     await active?.stop();
   };
-
-  for (const event of ["agent_start", "turn_start", "message_end", "turn_end", "agent_end"] as const) {
-    pi.on(event, ((e: LoopEvent, ctx: Ctx) => {
-      if (scheduler?.owns(ctx)) scheduler.observe(e);
-    }) as never);
-  }
 
   for (const ev of ["session_start", "session_switch", "session_branch", "session_tree"] as const) {
     pi.on(ev, start as never);

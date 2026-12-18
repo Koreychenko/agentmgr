@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -42,6 +41,10 @@ func TestSchedulerToolsAndControllerIsolation(t *testing.T) {
 	const owner = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	const other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	client := manager.NewClient(socket).WithController(owner)
+	// The OMP receiver registers its controller before scheduling.
+	if err := client.BindSchedule(ctx, protocol.ScheduleBinding{Agent: protocol.AgentOMP, Cwd: dir}); err != nil {
+		t.Fatal(err)
+	}
 	local, err := NewLocal(ctx, client)
 	if err != nil {
 		t.Fatal(err)
@@ -122,74 +125,9 @@ func TestSchedulerToolsAndControllerIsolation(t *testing.T) {
 		t.Fatalf("override changed schedule: %+v", def)
 	}
 
-	// Use the adapter protocol over the same private socket, not a result-writing tool.
-	httpClient := http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-	}}}
-	defer httpClient.CloseIdleConnections()
-	post := func(token, op string, body any, success bool) protocol.ScheduledRun {
-		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, "POST", "http://agentmgr/v1/scheduler/"+op, bytes.NewReader(mustJSON(t, body)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		resp, err := httpClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		if (resp.StatusCode == 200) != success {
-			t.Fatalf("%s returned %d", op, resp.StatusCode)
-		}
-		var r protocol.ScheduledRun
-		if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
-			t.Fatal(err)
-		}
-		return r
-	}
-	if r := post(owner, "claim", protocol.ScheduledClaim{AttemptID: protocol.NewID("attempt")}, true); r.RunID != "" {
-		t.Fatal("paused run dispatched")
-	}
-	call("pause_schedule", map[string]any{"schedule_id": schedule.ScheduleID, "command_id": "resume", "paused": false})
-	if r := post(other, "claim", protocol.ScheduledClaim{AttemptID: protocol.NewID("attempt")}, true); r.RunID != "" {
-		t.Fatal("wrong session received a grant")
-	}
-	claim := protocol.ScheduledClaim{AttemptID: protocol.NewID("attempt")}
-	lost := post(owner, "claim", claim, true)
-	if prior := post(owner, "inflight", struct{}{}, true); prior.RunID != runID || prior.AttemptID != claim.AttemptID {
-		t.Fatalf("cannot identify lost grant: %+v", prior)
-	}
-	release := protocol.ScheduledReceipt{RunID: lost.RunID, AttemptID: claim.AttemptID, Outcome: "deferred"}
-	post(owner, "receipt", release, true)
-	claim.AttemptID = protocol.NewID("attempt")
-	grant := post(owner, "claim", claim, true)
-	post(owner, "receipt", release, false)
-	if grant.RunID != runID || grant.AttemptID != claim.AttemptID || grant.Prompt != "one occurrence" || grant.RunAt != "2020-01-01T00:00:00Z" {
-		t.Fatalf("grant: %+v", grant)
-	}
-	if r := post(owner, "claim", protocol.ScheduledClaim{AttemptID: protocol.NewID("attempt")}, true); r.RunID != "" {
-		t.Fatal("duplicate grant")
-	}
-	assertToolError(t, ctx, local, "cancel_scheduled_run", map[string]any{"command_id": "late", "run_id": runID})
-	receipt := protocol.ScheduledReceipt{RunID: runID, AttemptID: grant.AttemptID, TurnID: "omp-entry", Outcome: "admitted"}
-	post(other, "receipt", receipt, false)
-	post(owner, "receipt", receipt, true)
-	if !bytes.Contains(call("get_scheduled_run", key), []byte(`"admitted"`)) {
-		t.Fatal("missing admission")
-	}
-	assertToolError(t, ctx, local, "get_scheduled_result", key)
-	receipt.Outcome = "replied"
-	receipt.Text = strings.Repeat("actual reply\n", 5000)
-	post(owner, "receipt", receipt, true)
-	post(owner, "receipt", receipt, true)
-	receipt.Text = "different"
-	post(owner, "receipt", receipt, false)
+	// Execution, results and notices are the daemon's (manager tests); here
+	// only the owner may read a run's result.
 	assertToolError(t, ctx, otherLocal, "get_scheduled_result", key)
-	var actual protocol.ScheduledResult
-	if err := json.Unmarshal(call("get_scheduled_result", key), &actual); err != nil || actual.Text != strings.Repeat("actual reply\n", 5000) || actual.TurnID != "omp-entry" || actual.AttemptID != grant.AttemptID {
-		t.Fatalf("wrong result: %v, %d bytes", err, len(actual.Text))
-	}
 	call("schedule_task", map[string]any{"command_id": "second", "prompt": "cancel me", "cron": "0 9 * * *", "timezone": "Europe/Paris"})
 	if err := json.Unmarshal(call("list_scheduled_runs", map[string]any{}), &runs); err != nil || len(runs.Runs) != 2 {
 		t.Fatal("missing recurring run")
